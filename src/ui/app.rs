@@ -1,7 +1,7 @@
 //! 应用状态机（UI 阶段）：视图切换、选中/过滤、滚动、键盘导航。
 //!
 //! 为方便调试，**保留托盘与窗口置顶**；其余业务（剪贴板写入、cloak 显隐、
-//! 失焦隐藏、全局热键、行内增删改）暂不接入，等 UI 打磨完再接。
+//! 全局热键、行内增删改）暂不接入，等 UI 打磨完再接。
 
 use std::time::Duration;
 
@@ -37,9 +37,8 @@ pub struct UiApp {
     search: Entity<InputState>,
     card_w: f32,
     card_h: f32,
-    /// 工具栏/设置页「置顶」开关；true 时调 win32 topmost（调试用）。
+    /// 工具栏/设置页「置顶」开关；true 时调 win32 topmost。
     pinned: bool,
-    auto_hide: bool,
     preview_state: Entity<PreviewState>,
     preview_window: Option<isize>,
     main_bounds: Bounds<Pixels>,
@@ -75,7 +74,6 @@ impl UiApp {
             card_w: DEFAULT_CARD_W,
             card_h: DEFAULT_CARD_H,
             pinned: false,
-            auto_hide: true,
             preview_state,
             preview_window: None,
             main_bounds: window.bounds(),
@@ -284,19 +282,17 @@ impl UiApp {
         self.refresh_preview(cx);
     }
 
-    /// 置顶开关：翻转 UI 状态并调 win32 topmost（调试期保留）。
+    /// 置顶开关：翻转 UI 状态并调 win32 topmost。
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
         self.pinned = !self.pinned;
         let pinned = self.pinned;
-        let handle = self.window;
-        let _ = handle.update(cx, |_, window, _| {
-            if let Some(hwnd) = win::hwnd_of(window) {
-                win::set_topmost(hwnd, pinned);
-            }
-        });
+        // 直接对主窗 hwnd 设置：在当前 view 的 update 里再 update 同一个
+        // window handle 不保证执行，之前置顶无效就是这个原因。
+        win::set_topmost(self.main_hwnd, pinned);
         if let Some(hwnd) = self.preview_window {
             win::set_topmost(hwnd, pinned);
         }
+        cx.notify();
     }
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -307,10 +303,6 @@ impl UiApp {
 
     pub fn back_to_list(&mut self) {
         self.view = View::List;
-    }
-
-    pub fn toggle_auto_hide(&mut self) {
-        self.auto_hide = !self.auto_hide;
     }
 
     pub fn exit(&mut self, cx: &mut Context<Self>) {
@@ -464,7 +456,6 @@ impl UiApp {
         }
         let selected = self.selected;
         let pinned = self.pinned;
-        let auto_hide = self.auto_hide;
         let tab = self.tab;
         let scroll = self.scroll;
         let view_kind = self.view;
@@ -560,7 +551,7 @@ impl UiApp {
                 card = card.child(list_el.children(rows));
             }
             View::Settings => {
-                card = card.child(settings::render_with_state(&this, cx, auto_hide, pinned));
+                card = card.child(settings::render_with_state(&this, cx, pinned));
             }
         }
 

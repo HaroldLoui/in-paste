@@ -14,10 +14,8 @@ use crate::ui::no_drag_div;
 pub fn render_with_state(
     view: &Entity<crate::ui::app::UiApp>,
     cx: &App,
-    auto_hide: bool,
     pinned: bool,
 ) -> impl IntoElement {
-    let v_auto = view.clone();
     let v_pin = view.clone();
 
     div()
@@ -62,17 +60,6 @@ pub fn render_with_state(
                 .flex()
                 .flex_col()
                 .gap(pxu(8.))
-                .child(switch_row(
-                    "auto-hide",
-                    "失焦时自动隐藏",
-                    auto_hide,
-                    move |cx| {
-                        v_auto.update(cx, |this, cx| {
-                            this.toggle_auto_hide();
-                            cx.notify();
-                        });
-                    },
-                ))
                 .child(switch_row(
                     "pin",
                     "窗口置顶（钉住）",

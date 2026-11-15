@@ -560,7 +560,7 @@ impl UiApp {
                 card = card.child(list_el.children(rows));
             }
             View::Settings => {
-                card = card.child(settings::render_with_state(&this, auto_hide, pinned));
+                card = card.child(settings::render_with_state(&this, cx, auto_hide, pinned));
             }
         }
 

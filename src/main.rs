@@ -27,9 +27,11 @@ fn main() {
 
         register_fonts(cx);
         Theme::update(cx, |theme| {
-            theme.font_family = "Microsoft YaHei".into();
-            theme.mono_font_family = "Consolas".into();
+            // 字体内部 family 名：SC 版是 "HarmonyOS Sans SC"，不是文件名。
+            theme.font_family = "HarmonyOS Sans SC".into();
+            theme.mono_font_family = "JetBrains Mono".into();
             theme.font_size = px(16.0 * crate::theme::UI_SCALE);
+            theme.mono_font_size = px(13.0 * crate::theme::UI_SCALE);
             // gpui-component RootPlugin 会给根表面刷不透明主题底色，
             // 盖住透明窗口留白 → 置为透明。
             let clear = theme.transparent;
@@ -96,7 +98,9 @@ fn main() {
 
 /// 加载系统 CJK 字体；失败不致命（DirectWrite 仍可解析已装字体）。
 fn register_fonts(cx: &mut App) {
-    let candidates: [&[u8]; 2] = [
+    let candidates: [&[u8]; 4] = [
+        include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"),
+        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
         include_bytes!("C:/Windows/Fonts/msyh.ttc"),
         include_bytes!("C:/Windows/Fonts/segoeui.ttf"),
     ];

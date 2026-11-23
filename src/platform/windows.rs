@@ -214,6 +214,10 @@ pub mod win {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE {
+            crate::platform::clipboard::mark_changed();
+            return 0;
+        }
         // 主窗拖拽的上下限：WM_GETMINMAXINFO 是系统 sizing loop 真正遵守的地方。
         // 只在 observe_window_bounds 里 clamp 卡片状态不能阻止原生窗口继续变大。
         if msg == WM_GETMINMAXINFO && lparam != 0 {

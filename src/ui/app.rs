@@ -1,14 +1,12 @@
-//! 应用状态机（UI 阶段）：视图切换、选中/过滤、滚动、键盘导航。
-//!
-//! 为方便调试，**保留托盘与窗口置顶**；其余业务（剪贴板写入、cloak 显隐、
-//! 全局热键、行内增删改）暂不接入，等 UI 打磨完再接。
+//! 应用状态机：剪贴板历史、选择/过滤、预览、键盘导航与托盘。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use crate::core::{self, Item};
+use crate::core::{History, Item};
+use crate::platform::clipboard::{Clipboard, Event as ClipboardEvent};
 use crate::platform::{self, Tray, TrayAction, windows::win};
 use crate::theme::*;
 use crate::ui::preview::{
@@ -17,7 +15,10 @@ use crate::ui::preview::{
 };
 use crate::ui::{drag_zone, row, settings, toolbar};
 
-actions!(in_paste, [MoveUp, MoveDown, Escape, FocusSearch,]);
+actions!(
+    in_paste,
+    [MoveUp, MoveDown, Escape, FocusSearch, CopySelected]
+);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -27,8 +28,9 @@ enum View {
 
 pub struct UiApp {
     window: AnyWindowHandle,
-    items: Vec<Item>,
-    selected: Option<usize>,
+    history: History,
+    /// 稳定记录 ID，异步采集、排序后仍指向同一条内容。
+    selected: Option<u64>,
     /// 当前悬停的可见行（用于 hover 显示行内按钮）。
     pub hovered: Option<usize>,
     tab: usize,
@@ -45,6 +47,11 @@ pub struct UiApp {
     main_scale: f32,
     main_hwnd: isize,
     _tray: Option<Tray>,
+    clipboard: Option<Clipboard>,
+    error: Option<String>,
+    copying: bool,
+    panel_visible: bool,
+    last_time_refresh: Instant,
 }
 
 impl UiApp {
@@ -52,19 +59,34 @@ impl UiApp {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("search..."));
         let preview_state = cx.new(|_| PreviewState::default());
 
-        cx.subscribe_in(&search, window, |this, _state, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
+        cx.subscribe_in(&search, window, |this, _state, event, _, cx| match event {
+            InputEvent::Change => {
                 this.selected = None;
+                this.hovered = None;
                 this.scroll = 0.0;
                 this.refresh_preview(cx);
                 cx.notify();
             }
+            InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            } => {
+                if let Some(id) = this.selected {
+                    this.on_row_action(id, row::RowAction::Copy, cx);
+                }
+            }
+            _ => {}
         })
         .detach();
 
+        let main_hwnd = win::hwnd_of(window).unwrap_or(0);
+        let (clipboard, error) = match Clipboard::install(main_hwnd) {
+            Ok(clipboard) => (Some(clipboard), None),
+            Err(error) => (None, Some(format!("剪贴板监听注册失败：{error}"))),
+        };
         let view = Self {
             window: window.window_handle(),
-            items: core::initial_items(),
+            history: History::default(),
             selected: None,
             hovered: None,
             tab: 0,
@@ -78,8 +100,13 @@ impl UiApp {
             preview_window: None,
             main_bounds: window.bounds(),
             main_scale: window.scale_factor(),
-            main_hwnd: win::hwnd_of(window).unwrap_or(0),
+            main_hwnd,
             _tray: platform::tray::install(),
+            clipboard,
+            error,
+            copying: false,
+            panel_visible: true,
+            last_time_refresh: Instant::now(),
         };
 
         // 主窗口尺寸/位置是权威；卡片跟随 viewport，预览窗口跟随卡片和选中行。
@@ -109,22 +136,24 @@ impl UiApp {
 
     fn visible(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();
-        let mut visible: Vec<usize> = (0..self.items.len())
-            .filter(|&i| self.items[i].kind.matches_tab(self.tab))
-            .filter(|&i| self.items[i].matches_query(&query))
-            .collect();
-        visible.sort_by_key(|&i| !self.items[i].pinned);
-        visible
+        (0..self.history.items.len())
+            .filter(|&i| self.history.items[i].kind.matches_tab(self.tab))
+            .filter(|&i| self.history.items[i].matches_query(&query))
+            .collect()
     }
 
     fn selected_item(&self, cx: &App) -> Option<Item> {
         if self.view != View::List {
             return None;
         }
-        let pos = self.selected?;
+        let id = self.selected?;
         let query = self.query(cx);
         let visible = self.visible(&query);
-        visible.get(pos).map(|&real| self.items[real])
+        visible
+            .iter()
+            .map(|&real| &self.history.items[real])
+            .find(|item| item.id == id)
+            .cloned()
     }
 
     /// 选中行在卡片内的逻辑位置，以及预览窗口的左上角/相对主窗的位置。
@@ -241,12 +270,18 @@ impl UiApp {
             return Some(hwnd);
         }
         self.preview_window = None;
-        let pos = self.selected?;
+        let pos = self.selected_position(cx)?;
         let (x, y, _) = self.preview_placement(pos);
         self.create_preview_window(cx, x, y)
     }
 
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if !self.panel_visible {
+            if let Some(hwnd) = self.preview_window {
+                win::set_cloaked(hwnd, true);
+            }
+            return;
+        }
         let Some(item) = self.selected_item(cx) else {
             if let Some(hwnd) = self.preview_window {
                 win::set_cloaked(hwnd, true);
@@ -256,13 +291,13 @@ impl UiApp {
         let Some(hwnd) = self.ensure_preview_window(cx) else {
             return;
         };
-        let Some(pos) = self.selected else {
+        let Some(pos) = self.selected_position(cx) else {
             return;
         };
         let (x, y, side) = self.preview_placement(pos);
 
         self.preview_state.update(cx, |state, cx| {
-            if state.item != Some(item) || state.side != side {
+            if state.item.as_ref() != Some(&item) || state.side != side {
                 state.item = Some(item);
                 state.side = side;
                 cx.notify();
@@ -278,6 +313,7 @@ impl UiApp {
     pub fn set_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
         self.tab = tab;
         self.selected = None;
+        self.hovered = None;
         self.scroll = 0.0;
         self.refresh_preview(cx);
     }
@@ -311,11 +347,11 @@ impl UiApp {
         cx.quit();
     }
 
-    pub fn on_row_select(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected = if self.selected == Some(pos) {
+    pub fn on_row_select(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = if self.selected == Some(id) {
             None
         } else {
-            Some(pos)
+            Some(id)
         };
         self.refresh_preview(cx);
         // 选中行后把键盘焦点留在搜索框：预览窗口是 no-activate 的，
@@ -324,16 +360,72 @@ impl UiApp {
         cx.notify();
     }
 
-    /// 行内按钮：UI 阶段只做选中反馈，不写剪贴板、不改数据、不藏面板。
-    pub fn on_row_action(&mut self, _real: usize, action: row::RowAction, cx: &mut Context<Self>) {
+    pub fn on_row_action(&mut self, id: u64, action: row::RowAction, cx: &mut Context<Self>) {
         match action {
-            row::RowAction::Copy | row::RowAction::Pin | row::RowAction::Delete => {
-                // 业务后接：复制到剪贴板 / 置顶排序 / 删除记录
-                self.selected = None;
-                self.refresh_preview(cx);
-                cx.notify();
+            row::RowAction::Copy => {
+                if self.copying {
+                    return;
+                }
+                let Some(item) = self.history.items.iter().find(|item| item.id == id) else {
+                    return;
+                };
+                let result = match &self.clipboard {
+                    Some(clipboard) => clipboard.copy(id, item.text.clone()),
+                    None => Err(std::io::Error::other("剪贴板监听未就绪")),
+                };
+                match result {
+                    Ok(()) => {
+                        self.copying = true;
+                        self.error = None;
+                    }
+                    Err(error) => self.error = Some(format!("复制失败：{error}")),
+                }
             }
+            row::RowAction::Pin => self.history.toggle_pin(id),
+            row::RowAction::Delete => self.history.remove(id),
         }
+        self.hovered = None;
+        self.reconcile_selection(cx);
+        cx.notify();
+    }
+
+    fn selected_position(&self, cx: &App) -> Option<usize> {
+        let id = self.selected?;
+        self.visible(&self.query(cx))
+            .iter()
+            .position(|&real| self.history.items[real].id == id)
+    }
+
+    fn reconcile_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(pos) = self.selected_position(cx) {
+            self.ensure_visible(pos, cx);
+        } else {
+            self.selected = None;
+            let count = self.visible(&self.query(cx)).len();
+            let total = if count == 0 {
+                0.0
+            } else {
+                ROW0_H + (count - 1) as f32 * ROW_H
+            };
+            self.scroll = self
+                .scroll
+                .min((total - (self.card_h - LIST_TOP - LIST_BOTTOM_PAD)).max(0.0));
+        }
+        self.refresh_preview(cx);
+    }
+
+    fn set_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.panel_visible = visible;
+        self.hovered = None;
+        win::set_cloaked(self.main_hwnd, !visible);
+        if visible {
+            self.focus_search(cx);
+            let _ = self
+                .window
+                .update(cx, |_, window, _| window.activate_window());
+        }
+        self.refresh_preview(cx);
+        cx.notify();
     }
 
     // ---------------------------------------------------------------- 键盘
@@ -345,20 +437,20 @@ impl UiApp {
             return;
         }
         let len = visible.len() as isize;
-        let next = match (self.selected, delta > 0) {
+        let next = match (self.selected_position(cx), delta > 0) {
             (Some(i), true) => (i as isize + 1).min(len - 1),
             (Some(i), false) => (i as isize - 1).max(0),
             (None, true) => 0,
             (None, false) => len - 1,
         };
-        self.selected = Some(next as usize);
-        self.ensure_visible(next as usize);
+        self.selected = Some(self.history.items[visible[next as usize]].id);
+        self.ensure_visible(next as usize, cx);
         self.refresh_preview(cx);
         self.focus_search(cx);
         cx.notify();
     }
 
-    fn ensure_visible(&mut self, index: usize) {
+    fn ensure_visible(&mut self, index: usize, cx: &App) {
         let top = if index == 0 {
             LIST_TOP
         } else {
@@ -374,7 +466,7 @@ impl UiApp {
         } else if vis_bottom > list_bottom {
             self.scroll += vis_bottom - list_bottom;
         }
-        let total = ROW0_H + (self.items.len().saturating_sub(1)) as f32 * ROW_H;
+        let total = ROW0_H + (self.visible(&self.query(cx)).len().saturating_sub(1)) as f32 * ROW_H;
         let max_scroll = (total - (list_bottom - list_top)).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max_scroll);
     }
@@ -398,8 +490,9 @@ impl UiApp {
                     cx.notify();
                 } else if self.selected.take().is_some() {
                     cx.notify();
+                } else {
+                    self.set_panel_visible(false, cx);
                 }
-                // 无查询且无选中：UI 阶段不隐藏面板（业务后接）
             }
         }
         self.refresh_preview(cx);
@@ -415,26 +508,48 @@ impl UiApp {
         cx.notify();
     }
 
-    // ---------------------------------------------------------------- 托盘轮询（调试期保留）
+    // ---------------------------------------------------------------- 剪贴板与托盘轮询
 
-    /// 由 main 的定时任务调用：处理托盘菜单事件。
-    /// 托盘「显示/隐藏」暂改为聚焦窗口（cloak 显隐属业务，后接）。
+    /// 后台线程做剪贴板读写，UI 线程只消费结果。
     pub fn poll(&mut self, cx: &mut Context<Self>) {
+        while let Some(event) = self.clipboard.as_ref().and_then(Clipboard::take_event) {
+            match event {
+                ClipboardEvent::Text(text) => {
+                    self.history.capture(text);
+                    self.hovered = None;
+                    self.error = None;
+                    self.reconcile_selection(cx);
+                }
+                ClipboardEvent::Copied(id) => {
+                    self.copying = false;
+                    self.error = None;
+                    if let Some(item) = self.history.items.iter().find(|item| item.id == id) {
+                        self.history.capture(item.text.to_string());
+                    }
+                    self.set_panel_visible(false, cx);
+                }
+                ClipboardEvent::CopyError(error) => {
+                    self.copying = false;
+                    self.error = Some(error);
+                }
+                ClipboardEvent::ReadError(error) => self.error = Some(error),
+            }
+            cx.notify();
+        }
+        if self.last_time_refresh.elapsed() >= Duration::from_secs(60) {
+            self.last_time_refresh = Instant::now();
+            cx.notify();
+        }
         let Some(action) = platform::tray::take_action() else {
             return;
         };
         match action {
             TrayAction::Toggle => {
                 self.view = View::List;
-                let handle = self.window;
-                let search = self.search.clone();
-                let _ = handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    search.update(cx, |state, cx| state.focus(window, cx));
-                });
-                cx.notify();
+                self.set_panel_visible(!self.panel_visible, cx);
             }
             TrayAction::Settings => {
+                self.set_panel_visible(true, cx);
                 self.view = View::Settings;
                 self.selected = None;
                 self.refresh_preview(cx);
@@ -449,11 +564,6 @@ impl UiApp {
     fn render_ui(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let q = self.query(cx);
         let visible = self.visible(&q);
-        if let Some(sel) = self.selected
-            && sel >= visible.len()
-        {
-            self.selected = None;
-        }
         let selected = self.selected;
         let pinned = self.pinned;
         let tab = self.tab;
@@ -489,7 +599,7 @@ impl UiApp {
             View::List => {
                 card = card.child(toolbar::render(&this, tab, pinned, &search));
 
-                let total = ROW0_H + (self.items.len().saturating_sub(1)) as f32 * ROW_H;
+                let total = ROW0_H + (visible.len().saturating_sub(1)) as f32 * ROW_H;
                 let list_h = card_h - LIST_TOP - LIST_BOTTOM_PAD;
                 let max_scroll = (total - list_h).max(0.0);
                 let v_scroll = this.clone();
@@ -525,7 +635,11 @@ impl UiApp {
                             .justify_center()
                             .text_size(pxu(17.))
                             .text_color(c(MUTED))
-                            .child("没有匹配的剪贴板记录")
+                            .child(if self.history.items.is_empty() {
+                                "复制文本或链接后，记录会显示在这里"
+                            } else {
+                                "没有匹配的剪贴板记录"
+                            })
                             .into_any_element(),
                     ]
                 } else {
@@ -538,11 +652,10 @@ impl UiApp {
                             .flex_col()
                             .mt(px(offset))
                             .children(visible.iter().enumerate().map(|(pos, &real)| {
-                                let item = &self.items[real];
-                                let is_sel = selected == Some(pos);
+                                let item = &self.history.items[real];
+                                let is_sel = selected == Some(item.id);
                                 let is_hovered = self.hovered == Some(pos);
-                                row::render(&this, pos, real, item, is_sel, is_hovered)
-                                    .into_any_element()
+                                row::render(&this, pos, item, is_sel, is_hovered).into_any_element()
                             }))
                             .into_any_element(),
                     ]
@@ -555,6 +668,16 @@ impl UiApp {
             }
         }
 
+        if let Some(error) = &self.error {
+            card = card.child(
+                div()
+                    .px(px(TOOLBAR_PAD_X))
+                    .pb(pxu(12.))
+                    .text_size(pxu(16.))
+                    .text_color(c(RED))
+                    .child(error.clone()),
+            );
+        }
         // 预览是独立窗口，主窗口的尺寸/位置/内容都不再为它让路。
         div().id("root").size_full().child(card).into_any_element()
     }
@@ -573,7 +696,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", MoveDown, None),
         KeyBinding::new("escape", Escape, None),
         KeyBinding::new("ctrl-f", FocusSearch, None),
-        // enter / delete 绑定业务（复制、删除），UI 阶段不注册
+        // 输入框也会发 PressEnter，copying 标志避免两条路径重复写入。
+        KeyBinding::new("enter", CopySelected, None),
     ]);
 }
 
@@ -595,9 +719,17 @@ pub fn wire_actions(view: &Entity<UiApp>, cx: &mut App) {
     cx.on_action(move |_: &FocusSearch, cx| {
         v.update(cx, |this, cx| this.focus_search(cx));
     });
+    let v = view.clone();
+    cx.on_action(move |_: &CopySelected, cx| {
+        v.update(cx, |this, cx| {
+            if let Some(id) = this.selected {
+                this.on_row_action(id, row::RowAction::Copy, cx);
+            }
+        });
+    });
 }
 
-/// 后台轮询：托盘事件（调试期保留）。
+/// 后台轮询：消费剪贴板工作线程结果和托盘事件。
 pub fn spawn_poll(view: &Entity<UiApp>, cx: &mut App) {
     let weak = view.downgrade();
     cx.spawn(async move |cx| {

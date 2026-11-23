@@ -1,9 +1,11 @@
 //! 平台壳：Win32 窗口操作、全局热键、系统托盘。
 //!
-//! UI 阶段：托盘与置顶在用；热键暂未接（业务后接），模块保留。
+//! 剪贴板、托盘与窗口层可用；全局热键模块等待接线。
 
 #![allow(dead_code)]
 
+#[cfg(windows)]
+pub mod clipboard;
 pub mod hotkey;
 pub mod tray;
 pub mod windows;

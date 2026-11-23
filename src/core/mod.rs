@@ -2,4 +2,4 @@
 
 pub mod model;
 
-pub use model::{Item, Kind, initial_items};
+pub use model::{History, Item, Kind};

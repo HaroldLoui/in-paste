@@ -19,21 +19,17 @@ pub enum RowAction {
     Delete,
 }
 
-/// `view` 用于回写选中/悬停/操作；`pos` 是可见列表位置，`real` 是 items 真实下标。
+/// `pos` 用于布局与 hover，操作绑定稳定的记录 ID。
 pub fn render(
     view: &Entity<crate::ui::app::UiApp>,
     pos: usize,
-    real: usize,
     item: &Item,
     selected: bool,
     hovered: bool,
 ) -> impl IntoElement {
     let kind = item.kind;
-    let tile_bg = match kind {
-        Kind::Pdf => TILE_PDF,
-        _ if selected => TILE_SELECTED,
-        _ => TILE_NORMAL,
-    };
+    let tile_bg = if selected { TILE_SELECTED } else { TILE_NORMAL };
+    let id = item.id;
 
     let v_select = view.clone();
     let v_hover = view.clone();
@@ -67,7 +63,7 @@ pub fn render(
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             v_select.update(cx, |this, cx| {
-                this.on_row_select(pos, window, cx);
+                this.on_row_select(id, window, cx);
             });
         })
         .child(
@@ -94,7 +90,7 @@ pub fn render(
                         .truncate()
                         .text_size(pxu(20.))
                         .text_color(c(INK))
-                        .child(item.title),
+                        .child(item.title.clone()),
                 )
                 .child(
                     div()
@@ -102,7 +98,7 @@ pub fn render(
                         .gap(pxu(8.))
                         .text_size(pxu(17.))
                         .text_color(c(MUTED))
-                        .child(item.meta),
+                        .child(item.meta()),
                 ),
         )
         .when(pinned, |d| {
@@ -115,7 +111,7 @@ pub fn render(
                     .gap(pxu(6.))
                     .child(action_btn("copy", IconName::Copy, NAVY, move |cx| {
                         v_copy.update(cx, |this, cx| {
-                            this.on_row_action(real, RowAction::Copy, cx);
+                            this.on_row_action(id, RowAction::Copy, cx);
                         });
                     }))
                     .child(action_btn(
@@ -124,13 +120,13 @@ pub fn render(
                         if pinned { ACCENT } else { NAVY },
                         move |cx| {
                             v_pin.update(cx, |this, cx| {
-                                this.on_row_action(real, RowAction::Pin, cx);
+                                this.on_row_action(id, RowAction::Pin, cx);
                             });
                         },
                     ))
                     .child(action_btn("del", IconName::Trash, RED, move |cx| {
                         v_del.update(cx, |this, cx| {
-                            this.on_row_action(real, RowAction::Delete, cx);
+                            this.on_row_action(id, RowAction::Delete, cx);
                         });
                     })),
             )
@@ -140,11 +136,7 @@ pub fn render(
 fn tile_content(kind: Kind) -> impl IntoElement {
     match kind {
         Kind::Link => icons::icon_colored(IconName::Link, 28., NAVY).into_any_element(),
-        Kind::Pdf => icons::icon_colored(IconName::File, 28., RED).into_any_element(),
-        Kind::Image => icons::icon_colored(IconName::Image, 28., NAVY).into_any_element(),
-        Kind::Text | Kind::Rich => {
-            icons::icon_colored(IconName::FileText, 28., NAVY).into_any_element()
-        }
+        Kind::Text => icons::icon_colored(IconName::FileText, 28., NAVY).into_any_element(),
     }
 }
 

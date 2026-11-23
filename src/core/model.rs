@@ -1,99 +1,191 @@
-//! 列表数据与过滤（从 egui 版迁移，去掉 Ctrl+数字 相关假设）。
+//! 文本记录、分类、搜索与内存历史。
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub const MAX_ITEMS: usize = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,
-    Image,
     Link,
-    Pdf,
-    Rich,
 }
 
 impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "文本",
-            Self::Image => "图片",
             Self::Link => "链接",
-            Self::Pdf => "PDF",
-            Self::Rich => "富文本",
         }
     }
 
     pub fn matches_tab(self, tab: usize) -> bool {
         match tab {
-            0 => true,
-            1 => matches!(self, Kind::Text | Kind::Rich),
-            2 => self == Kind::Image,
-            3 => self == Kind::Pdf,
-            4 => self == Kind::Link,
+            1 => self == Self::Text,
+            2 | 3 => false,
+            4 => self == Self::Link,
             _ => true,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
+    pub id: u64,
     pub kind: Kind,
-    pub title: &'static str,
-    pub meta: &'static str,
+    pub title: String,
+    /// 保留剪贴板原文，包含换行和首尾空白。
+    pub text: Arc<str>,
+    pub created_at: SystemTime,
+    pub updated_at: SystemTime,
     pub pinned: bool,
 }
 
 impl Item {
     pub fn matches_query(&self, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        self.title.to_lowercase().contains(query)
-            || self.kind.label().to_lowercase().contains(query)
-            || self.meta.to_lowercase().contains(query)
+        query.is_empty()
+            || self.text.to_lowercase().contains(query)
+            || self.kind.label().contains(query)
     }
 
-    pub fn preview_title(&self) -> [&'static str; 2] {
-        match self.kind {
-            Kind::Text => ["这是一个示例文本，", "展示剪贴板工具的效果..."],
-            _ => [self.title, ""],
-        }
-    }
-
-    pub fn preview_body(&self) -> [&'static str; 2] {
-        match self.kind {
-            Kind::Text => ["这是一个示例文本，", "展示剪贴板工具的效果。"],
-            Kind::Image => ["风景图片.png", "1920 × 1080 · 2.4 MB"],
-            Kind::Link => [self.title, ""],
-            Kind::Pdf => [self.title, "PDF 文档 · 2.5 MB"],
-            Kind::Rich => [self.title, ""],
-        }
-    }
-
-    fn new(kind: Kind, title: &'static str, meta: &'static str) -> Self {
-        Self {
-            kind,
-            title,
-            meta,
-            pinned: false,
+    pub fn meta(&self) -> String {
+        let seconds = self.updated_at.elapsed().unwrap_or_default().as_secs();
+        match seconds {
+            0..60 => "刚刚".into(),
+            60..3600 => format!("{} 分钟前", seconds / 60),
+            3600..86400 => format!("{} 小时前", seconds / 3600),
+            _ => format!("{} 天前", seconds / 86400),
         }
     }
 }
 
-pub fn initial_items() -> Vec<Item> {
-    vec![
-        Item::new(
-            Kind::Text,
-            "这是一个示例文本，展示剪贴板工具的效果...",
-            "刚刚",
-        ),
-        Item::new(Kind::Image, "风景图片.png", "1 分钟前"),
-        Item::new(Kind::Link, "https://www.rust-lang.org/", "2 分钟前"),
-        Item::new(Kind::Pdf, "design_spec.pdf", "3 分钟前 · 2.5 MB"),
-        Item::new(Kind::Rich, "使用 Rust 开发高效的工具...", "5 分钟前"),
-        Item::new(
-            Kind::Text,
-            "cargo fmt --all && cargo clippy --all-targets",
-            "8 分钟前",
-        ),
-        Item::new(Kind::Link, "https://docs.rs/gpui/latest/gpui/", "12 分钟前"),
-        Item::new(Kind::Rich, "本周迭代范围：窗口层 spike 验收", "18 分钟前"),
-    ]
+#[derive(Default)]
+pub struct History {
+    pub items: Vec<Item>,
+    next_id: u64,
+}
+
+impl History {
+    pub fn capture(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        let now = SystemTime::now();
+        // 最多 1000 条，直接比较正文可避免 hash 碰撞和额外索引。
+        if let Some(item) = self.items.iter_mut().find(|item| *item.text == text) {
+            item.updated_at = now;
+        } else {
+            self.next_id += 1;
+            let trimmed = text.trim();
+            let is_url = trimmed
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                || trimmed
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+            let kind = if is_url && !trimmed.chars().any(char::is_whitespace) {
+                Kind::Link
+            } else {
+                Kind::Text
+            };
+            let title: String = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("空白文本")
+                .chars()
+                .take(120)
+                .collect();
+            self.items.push(Item {
+                id: self.next_id,
+                kind,
+                title,
+                text: text.into(),
+                created_at: now,
+                updated_at: now,
+                pinned: false,
+            });
+        }
+        self.sort();
+        self.items.truncate(MAX_ITEMS);
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.pinned = !item.pinned;
+        }
+        self.sort();
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        self.items.retain(|item| item.id != id);
+    }
+
+    fn sort(&mut self) {
+        self.items.sort_by_key(|item| {
+            (
+                std::cmp::Reverse(item.pinned),
+                std::cmp::Reverse(item.updated_at),
+                std::cmp::Reverse(item.id),
+            )
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dedup_preserves_id_pin_and_original_whitespace() {
+        let mut history = History::default();
+        history.capture("  第一行\r\n第二行  ".into());
+        let id = history.items[0].id;
+        history.toggle_pin(id);
+        history.capture("other".into());
+        history.capture("  第一行\r\n第二行  ".into());
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].id, id);
+        assert!(history.items[0].pinned);
+        assert_eq!(&*history.items[0].text, "  第一行\r\n第二行  ");
+        assert!(history.items[0].matches_query("第二行"));
+    }
+
+    #[test]
+    fn classifies_only_single_http_urls_as_links() {
+        let mut history = History::default();
+        for (text, expected) in [
+            ("https://rust-lang.org/", Kind::Link),
+            (" HTTPS://example.com/ ", Kind::Link),
+            ("https://example.com/ and text", Kind::Text),
+            ("中文😀", Kind::Text),
+        ] {
+            history.capture(text.into());
+            assert_eq!(history.items[0].kind, expected);
+        }
+    }
+
+    #[test]
+    fn recapture_moves_record_to_front_and_delete_removes_it() {
+        let mut history = History::default();
+        history.capture("first".into());
+        let id = history.items[0].id;
+        history.capture("second".into());
+        history.capture("first".into());
+        assert_eq!(history.items[0].id, id);
+        history.remove(id);
+        assert_eq!(&*history.items[0].text, "second");
+    }
+
+    #[test]
+    fn capacity_retains_pinned_records() {
+        let mut history = History::default();
+        history.capture("pinned".into());
+        let id = history.items[0].id;
+        history.toggle_pin(id);
+        for i in 0..MAX_ITEMS {
+            history.capture(i.to_string());
+        }
+        assert_eq!(history.items.len(), MAX_ITEMS);
+        assert_eq!(history.items[0].id, id);
+    }
 }

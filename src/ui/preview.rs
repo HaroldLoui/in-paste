@@ -40,13 +40,7 @@ pub fn render(item: Item) -> impl IntoElement {
                             Kind::Link => {
                                 icons::icon_colored(IconName::Link, 34., NAVY).into_any_element()
                             }
-                            Kind::Pdf => {
-                                icons::icon_colored(IconName::File, 34., RED).into_any_element()
-                            }
-                            Kind::Image => {
-                                icons::icon_colored(IconName::Image, 34., NAVY).into_any_element()
-                            }
-                            _ => icons::icon_colored(IconName::FileText, 34., NAVY)
+                            Kind::Text => icons::icon_colored(IconName::FileText, 34., NAVY)
                                 .into_any_element(),
                         }),
                 )
@@ -57,19 +51,13 @@ pub fn render(item: Item) -> impl IntoElement {
                         .flex()
                         .flex_col()
                         .gap(pxu(4.))
-                        .children(
-                            item.preview_title()
-                                .iter()
-                                .filter(|l| !l.is_empty())
-                                .map(|l| {
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .text_size(pxu(21.))
-                                        .text_color(c(INK))
-                                        .child(*l)
-                                        .into_any_element()
-                                }),
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(pxu(21.))
+                                .text_color(c(INK))
+                                .child(item.title.clone()),
                         ),
                 ),
         )
@@ -79,11 +67,14 @@ pub fn render(item: Item) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .gap(pxu(8.))
-                .children(item.preview_body().iter().map(|l| {
+                .min_h_0()
+                .overflow_hidden()
+                .children(item.text.lines().take(3).map(|line| {
                     div()
                         .text_size(pxu(20.))
                         .text_color(c(BODY))
-                        .child(*l)
+                        .truncate()
+                        .child(line.chars().take(240).collect::<String>())
                         .into_any_element()
                 })),
         )
@@ -131,7 +122,7 @@ impl PreviewWindow {
 impl Render for PreviewWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let item = state.item;
+        let item = state.item.clone();
         let side = state.side;
         let content_h = f32::from(window.viewport_size().height);
         let card_x = match side {

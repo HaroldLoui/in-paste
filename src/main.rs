@@ -13,15 +13,27 @@ mod theme;
 mod ui;
 
 use std::borrow::Cow;
+use std::process::ExitCode;
+use std::rc::Rc;
 
 use gpui_kit::component::theme::Theme;
 use gpui_kit::*;
 
-use crate::platform::windows::win;
+use crate::platform::{single_instance::Instance, windows::win};
 use crate::ui::icons::AppAssets;
 
-fn main() {
-    application().with_assets(AppAssets).run(|cx| {
+fn main() -> ExitCode {
+    let instance = match Instance::start() {
+        Ok(Some(instance)) => Rc::new(instance),
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(error) => {
+            Instance::report_startup_error(error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let ui_instance = Rc::clone(&instance);
+    let previous_foreground = win::foreground();
+    application().with_assets(AppAssets).run(move |cx| {
         init(cx);
         ui::app::bind_keys(cx);
 
@@ -73,9 +85,9 @@ fn main() {
                 eprintln!("[in-paste] hwnd hardened");
             }
             window.bounds_changed(cx);
-            let view = cx.new(|cx| ui::app::UiApp::new(window, cx));
+            let view = cx.new(|cx| ui::app::UiApp::new(window, previous_foreground, cx));
             ui::app::wire_actions(&view, cx);
-            ui::app::spawn_poll(&view, cx);
+            ui::app::spawn_poll(&view, ui_instance, cx);
             view
         })
         .expect("failed to open window");
@@ -94,6 +106,7 @@ fn main() {
 
         eprintln!("[in-paste] gpui rewrite started");
     });
+    ExitCode::SUCCESS
 }
 
 /// 加载系统 CJK 字体；失败不致命（DirectWrite 仍可解析已装字体）。

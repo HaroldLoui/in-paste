@@ -7,6 +7,7 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
+use crate::platform::hotkey;
 use crate::theme::*;
 use crate::ui::no_drag_div;
 
@@ -15,6 +16,7 @@ pub fn render_with_state(
     view: &Entity<crate::ui::app::UiApp>,
     cx: &App,
     pinned: bool,
+    hotkey_error: Option<&str>,
 ) -> impl IntoElement {
     let v_pin = view.clone();
 
@@ -51,9 +53,16 @@ pub fn render_with_state(
                         .bg(c(SEARCH_BG))
                         .text_size(pxu(17.))
                         .text_color(c(INK))
-                        .child("Ctrl + Shift + V"),
+                        .child(hotkey::LABEL),
                 ),
         )
+        .children(hotkey_error.map(|error| {
+            div()
+                .mt(pxu(8.))
+                .text_size(pxu(16.))
+                .text_color(c(RED))
+                .child(error.to_owned())
+        }))
         .child(
             div()
                 .mt(pxu(24.))
@@ -79,7 +88,7 @@ pub fn render_with_state(
                 .mt_auto()
                 .text_size(pxu(15.))
                 .text_color(c(MUTED))
-                .child("按 Esc 返回列表 · 点击卡片外会隐藏面板"),
+                .child("按 Esc 返回列表"),
         )
 }
 

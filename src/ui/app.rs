@@ -1,5 +1,6 @@
-//! 应用状态机：剪贴板历史、选择/过滤、预览、键盘导航与托盘。
+//! 应用状态机：剪贴板历史、选择/过滤、预览、窗口显隐与键盘导航。
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -7,6 +8,8 @@ use gpui_kit::*;
 
 use crate::core::{History, Item};
 use crate::platform::clipboard::{Clipboard, Event as ClipboardEvent};
+use crate::platform::hotkey::Hotkey;
+use crate::platform::single_instance::Instance;
 use crate::platform::{self, Tray, TrayAction, windows::win};
 use crate::theme::*;
 use crate::ui::preview::{
@@ -47,15 +50,18 @@ pub struct UiApp {
     main_scale: f32,
     main_hwnd: isize,
     _tray: Option<Tray>,
+    hotkey: Option<Hotkey>,
+    hotkey_error: Option<String>,
     clipboard: Option<Clipboard>,
     error: Option<String>,
     copying: bool,
     panel_visible: bool,
+    previous_foreground: isize,
     last_time_refresh: Instant,
 }
 
 impl UiApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, previous_foreground: isize, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("search..."));
         let preview_state = cx.new(|_| PreviewState::default());
 
@@ -80,6 +86,13 @@ impl UiApp {
         .detach();
 
         let main_hwnd = win::hwnd_of(window).unwrap_or(0);
+        let (hotkey, hotkey_error) = match Hotkey::install() {
+            Ok(hotkey) => (Some(hotkey), None),
+            Err(global_hotkey::Error::AlreadyRegistered(_)) => {
+                (None, Some("全局快捷键已被占用，可通过托盘呼出面板".into()))
+            }
+            Err(error) => (None, Some(format!("全局快捷键注册失败：{error}"))),
+        };
         let (clipboard, error) = match Clipboard::install(main_hwnd) {
             Ok(clipboard) => (Some(clipboard), None),
             Err(error) => (None, Some(format!("剪贴板监听注册失败：{error}"))),
@@ -102,10 +115,13 @@ impl UiApp {
             main_scale: window.scale_factor(),
             main_hwnd,
             _tray: platform::tray::install(),
+            hotkey,
+            hotkey_error,
             clipboard,
             error,
             copying: false,
             panel_visible: true,
+            previous_foreground,
             last_time_refresh: Instant::now(),
         };
 
@@ -415,17 +431,34 @@ impl UiApp {
     }
 
     fn set_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let foreground = win::foreground();
+        let panel_has_focus =
+            foreground == self.main_hwnd || Some(foreground) == self.preview_window;
         self.panel_visible = visible;
         self.hovered = None;
         win::set_cloaked(self.main_hwnd, !visible);
         if visible {
+            if !panel_has_focus && foreground != 0 {
+                self.previous_foreground = foreground;
+            }
             self.focus_search(cx);
             let _ = self
                 .window
                 .update(cx, |_, window, _| window.activate_window());
         }
         self.refresh_preview(cx);
+        if !visible {
+            let previous = std::mem::take(&mut self.previous_foreground);
+            if panel_has_focus && win::is_window(previous) && previous != win::shell_window() {
+                win::set_foreground(previous);
+            }
+        }
         cx.notify();
+    }
+
+    fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        self.view = View::List;
+        self.set_panel_visible(!self.panel_visible, cx);
     }
 
     // ---------------------------------------------------------------- 键盘
@@ -508,10 +541,10 @@ impl UiApp {
         cx.notify();
     }
 
-    // ---------------------------------------------------------------- 剪贴板与托盘轮询
+    // ---------------------------------------------------------------- 剪贴板与平台事件轮询
 
     /// 后台线程做剪贴板读写，UI 线程只消费结果。
-    pub fn poll(&mut self, cx: &mut Context<Self>) {
+    fn poll(&mut self, instance: &Instance, cx: &mut Context<Self>) {
         while let Some(event) = self.clipboard.as_ref().and_then(Clipboard::take_event) {
             match event {
                 ClipboardEvent::Text(text) => {
@@ -540,14 +573,17 @@ impl UiApp {
             self.last_time_refresh = Instant::now();
             cx.notify();
         }
+        if self.hotkey.as_ref().is_some_and(Hotkey::take_toggle) {
+            self.toggle_panel(cx);
+        }
+        if instance.take_show_request() {
+            self.set_panel_visible(true, cx);
+        }
         let Some(action) = platform::tray::take_action() else {
             return;
         };
         match action {
-            TrayAction::Toggle => {
-                self.view = View::List;
-                self.set_panel_visible(!self.panel_visible, cx);
-            }
+            TrayAction::Toggle => self.toggle_panel(cx),
             TrayAction::Settings => {
                 self.set_panel_visible(true, cx);
                 self.view = View::Settings;
@@ -664,7 +700,12 @@ impl UiApp {
                 card = card.child(list_el.children(rows));
             }
             View::Settings => {
-                card = card.child(settings::render_with_state(&this, cx, pinned));
+                card = card.child(settings::render_with_state(
+                    &this,
+                    cx,
+                    pinned,
+                    self.hotkey_error.as_deref(),
+                ));
             }
         }
 
@@ -729,8 +770,8 @@ pub fn wire_actions(view: &Entity<UiApp>, cx: &mut App) {
     });
 }
 
-/// 后台轮询：消费剪贴板工作线程结果和托盘事件。
-pub fn spawn_poll(view: &Entity<UiApp>, cx: &mut App) {
+/// 在 UI 线程轮询剪贴板结果及平台事件。
+pub fn spawn_poll(view: &Entity<UiApp>, instance: Rc<Instance>, cx: &mut App) {
     let weak = view.downgrade();
     cx.spawn(async move |cx| {
         loop {
@@ -741,7 +782,7 @@ pub fn spawn_poll(view: &Entity<UiApp>, cx: &mut App) {
                 break;
             };
             view.update(cx, |this, cx| {
-                this.poll(cx);
+                this.poll(&instance, cx);
             });
         }
     })

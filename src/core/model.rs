@@ -1,5 +1,6 @@
-//! 文本记录、分类、搜索与内存历史。
+//! 剪贴板记录模型、分类、搜索过滤与内存历史。
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -9,6 +10,8 @@ pub const MAX_ITEMS: usize = 1000;
 pub enum Kind {
     Text,
     Link,
+    Image,
+    File,
 }
 
 impl Kind {
@@ -16,13 +19,16 @@ impl Kind {
         match self {
             Self::Text => "文本",
             Self::Link => "链接",
+            Self::Image => "图片",
+            Self::File => "文件",
         }
     }
 
     pub fn matches_tab(self, tab: usize) -> bool {
         match tab {
             1 => self == Self::Text,
-            2 | 3 => false,
+            2 => self == Self::Image,
+            3 => self == Self::File,
             4 => self == Self::Link,
             _ => true,
         }
@@ -30,31 +36,100 @@ impl Kind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageData {
+    pub hash: u64,
+    pub width: u32,
+    pub height: u32,
+    /// PNG 编码字节。
+    pub png: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// 保留剪贴板原文，包含换行和首尾空白。
+    Text(Arc<str>),
+    Files(Vec<PathBuf>),
+    Image(ImageData),
+}
+
+impl Content {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Files(files) => files.is_empty(),
+            Self::Image(image) => image.png.is_empty() || image.width == 0 || image.height == 0,
+        }
+    }
+}
+
+/// FNV-1a 64 位哈希，用于图片去重和资产标识。
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: u64,
     pub kind: Kind,
     pub title: String,
-    /// 保留剪贴板原文，包含换行和首尾空白。
-    pub text: Arc<str>,
+    pub content: Content,
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
     pub pinned: bool,
 }
 
 impl Item {
+    pub fn is_pdf(&self) -> bool {
+        matches!(
+            &self.content,
+            Content::Files(files)
+                if !files.is_empty()
+                    && files.iter().all(|path| {
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+                    })
+        )
+    }
+
     pub fn matches_query(&self, query: &str) -> bool {
-        query.is_empty()
-            || self.text.to_lowercase().contains(query)
+        if query.is_empty()
+            || self.title.to_lowercase().contains(query)
             || self.kind.label().contains(query)
+        {
+            return true;
+        }
+        match &self.content {
+            Content::Text(text) => text.to_lowercase().contains(query),
+            Content::Files(files) => files
+                .iter()
+                .any(|path| path.to_string_lossy().to_lowercase().contains(query)),
+            Content::Image(image) => format!(
+                "{}x{} {}×{}",
+                image.width, image.height, image.width, image.height
+            )
+            .contains(query),
+        }
     }
 
     pub fn meta(&self) -> String {
-        let seconds = self.updated_at.elapsed().unwrap_or_default().as_secs();
-        match seconds {
-            0..60 => "刚刚".into(),
-            60..3600 => format!("{} 分钟前", seconds / 60),
-            3600..86400 => format!("{} 小时前", seconds / 3600),
-            _ => format!("{} 天前", seconds / 86400),
+        let time = relative_time(self.updated_at);
+        match &self.content {
+            Content::Text(_) => time,
+            Content::Files(files) => format!("{time} · {} 个文件", files.len()),
+            Content::Image(image) => {
+                format!(
+                    "{time} · {}×{} · {}",
+                    image.width,
+                    image.height,
+                    format_bytes(image.png.len())
+                )
+            }
         }
     }
 }
@@ -66,40 +141,21 @@ pub struct History {
 }
 
 impl History {
-    pub fn capture(&mut self, text: String) {
-        if text.is_empty() {
+    pub fn capture(&mut self, content: Content) {
+        if content.is_empty() {
             return;
         }
         let now = SystemTime::now();
-        // 最多 1000 条，直接比较正文可避免 hash 碰撞和额外索引。
-        if let Some(item) = self.items.iter_mut().find(|item| *item.text == text) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.content == content) {
             item.updated_at = now;
         } else {
             self.next_id += 1;
-            let trimmed = text.trim();
-            let is_url = trimmed
-                .get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-                || trimmed
-                    .get(..7)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
-            let kind = if is_url && !trimmed.chars().any(char::is_whitespace) {
-                Kind::Link
-            } else {
-                Kind::Text
-            };
-            let title: String = text
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("空白文本")
-                .chars()
-                .take(120)
-                .collect();
+            let (kind, title) = classify_and_title(&content);
             self.items.push(Item {
                 id: self.next_id,
                 kind,
                 title,
-                text: text.into(),
+                content,
                 created_at: now,
                 updated_at: now,
                 pinned: false,
@@ -131,35 +187,119 @@ impl History {
     }
 }
 
+fn classify_and_title(content: &Content) -> (Kind, String) {
+    match content {
+        Content::Text(text) => {
+            let trimmed = text.trim();
+            let is_url = trimmed
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                || trimmed
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+            let kind = if is_url && !trimmed.chars().any(char::is_whitespace) {
+                Kind::Link
+            } else {
+                Kind::Text
+            };
+            let title: String = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("空白文本")
+                .chars()
+                .take(120)
+                .collect();
+            (kind, title)
+        }
+        Content::Files(files) => {
+            let first = files
+                .first()
+                .map(|path| file_name_or_path(path))
+                .unwrap_or_else(|| "文件".into());
+            let title = if files.len() <= 1 {
+                first
+            } else {
+                format!("{first} 等 {} 个文件", files.len())
+            };
+            (Kind::File, title)
+        }
+        Content::Image(image) => (
+            Kind::Image,
+            format!("图片 {}×{}", image.width, image.height),
+        ),
+    }
+}
+
+pub fn file_name_or_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| (!name.is_empty()).then(|| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn relative_time(updated_at: SystemTime) -> String {
+    let seconds = updated_at.elapsed().unwrap_or_default().as_secs();
+    match seconds {
+        0..60 => "刚刚".into(),
+        60..3600 => format!("{} 分钟前", seconds / 60),
+        3600..86400 => format!("{} 小时前", seconds / 3600),
+        _ => format!("{} 天前", seconds / 86400),
+    }
+}
+
+pub fn format_bytes(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{} KB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn text(s: &str) -> Content {
+        Content::Text(Arc::from(s))
+    }
+
+    fn image(bytes: &[u8], width: u32, height: u32) -> Content {
+        Content::Image(ImageData {
+            hash: hash_bytes(bytes),
+            width,
+            height,
+            png: Arc::from(bytes),
+        })
+    }
+
     #[test]
     fn dedup_preserves_id_pin_and_original_whitespace() {
         let mut history = History::default();
-        history.capture("  第一行\r\n第二行  ".into());
+        history.capture(text("  第一行\r\n第二行  "));
         let id = history.items[0].id;
         history.toggle_pin(id);
-        history.capture("other".into());
-        history.capture("  第一行\r\n第二行  ".into());
+        history.capture(text("other"));
+        history.capture(text("  第一行\r\n第二行  "));
         assert_eq!(history.items.len(), 2);
         assert_eq!(history.items[0].id, id);
         assert!(history.items[0].pinned);
-        assert_eq!(&*history.items[0].text, "  第一行\r\n第二行  ");
+        assert_eq!(history.items[0].content, text("  第一行\r\n第二行  "));
         assert!(history.items[0].matches_query("第二行"));
     }
 
     #[test]
     fn classifies_only_single_http_urls_as_links() {
         let mut history = History::default();
-        for (text, expected) in [
+        for (input, expected) in [
             ("https://rust-lang.org/", Kind::Link),
             (" HTTPS://example.com/ ", Kind::Link),
             ("https://example.com/ and text", Kind::Text),
             ("中文😀", Kind::Text),
         ] {
-            history.capture(text.into());
+            history.capture(text(input));
             assert_eq!(history.items[0].kind, expected);
         }
     }
@@ -167,25 +307,71 @@ mod tests {
     #[test]
     fn recapture_moves_record_to_front_and_delete_removes_it() {
         let mut history = History::default();
-        history.capture("first".into());
+        history.capture(text("first"));
         let id = history.items[0].id;
-        history.capture("second".into());
-        history.capture("first".into());
+        history.capture(text("second"));
+        history.capture(text("first"));
         assert_eq!(history.items[0].id, id);
         history.remove(id);
-        assert_eq!(&*history.items[0].text, "second");
+        assert_eq!(history.items[0].content, text("second"));
     }
 
     #[test]
     fn capacity_retains_pinned_records() {
         let mut history = History::default();
-        history.capture("pinned".into());
+        history.capture(text("pinned"));
         let id = history.items[0].id;
         history.toggle_pin(id);
         for i in 0..MAX_ITEMS {
-            history.capture(i.to_string());
+            history.capture(text(&i.to_string()));
         }
         assert_eq!(history.items.len(), MAX_ITEMS);
+        assert_eq!(history.items[0].id, id);
+    }
+
+    #[test]
+    fn files_capture_formats_title_pdf_and_dedups() {
+        let mut history = History::default();
+        let single_pdf = vec![PathBuf::from(r"C:\docs\Report.PDF")];
+        history.capture(Content::Files(single_pdf.clone()));
+        assert_eq!(history.items[0].kind, Kind::File);
+        assert_eq!(history.items[0].title, "Report.PDF");
+        assert!(history.items[0].is_pdf());
+        assert!(history.items[0].kind.matches_tab(3));
+        assert!(history.items[0].matches_query("pdf"));
+        assert!(history.items[0].matches_query("report"));
+
+        let multi = vec![
+            PathBuf::from(r"C:\a\main.rs"),
+            PathBuf::from(r"C:\a\lib.rs"),
+        ];
+        history.capture(Content::Files(multi));
+        assert_eq!(history.items[0].title, "main.rs 等 2 个文件");
+        assert!(!history.items[0].is_pdf());
+        assert!(history.items[0].meta().contains("2 个文件"));
+
+        let pdf_id = history.items[1].id;
+        history.capture(Content::Files(single_pdf));
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items[0].id, pdf_id);
+    }
+
+    #[test]
+    fn images_capture_formats_meta_tabs_and_dedups() {
+        let mut history = History::default();
+        let bytes = [1u8, 2, 3, 4];
+        history.capture(image(&bytes, 1920, 1080));
+        assert_eq!(history.items[0].kind, Kind::Image);
+        assert_eq!(history.items[0].title, "图片 1920×1080");
+        assert!(history.items[0].kind.matches_tab(2));
+        assert!(history.items[0].matches_query("1920x1080"));
+        assert!(history.items[0].matches_query("图片"));
+        assert!(history.items[0].meta().contains("1920×1080"));
+
+        let id = history.items[0].id;
+        history.capture(text("text"));
+        history.capture(image(&bytes, 1920, 1080));
+        assert_eq!(history.items.len(), 2);
         assert_eq!(history.items[0].id, id);
     }
 }

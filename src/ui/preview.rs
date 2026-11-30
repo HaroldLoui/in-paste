@@ -1,15 +1,100 @@
-//! 右侧预览卡：头部图标与标题、正文。
+//! 右侧预览卡：头部图标与标题、正文/文件列表/图片预览。
+
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::core::{Item, Kind};
+use crate::core::{Content, Item, Kind};
 use crate::theme::*;
 use crate::ui::icons;
 
-pub fn render(item: Item) -> impl IntoElement {
-    let kind = item.kind;
+pub fn render(item: Item, image: Option<Arc<gpui_kit::Image>>) -> impl IntoElement {
+    let is_image = matches!(item.content, Content::Image(_));
+    let is_pdf = item.is_pdf();
+    let tile_size = if is_image { 52. } else { 76. };
+    let header_icon_size = if is_image { 26. } else { 34. };
+    let tile_bg = if is_pdf { TILE_PDF } else { TILE_HEADER };
+
+    let header_icon = match item.kind {
+        Kind::Link => icons::icon_colored(IconName::Link, header_icon_size, NAVY),
+        Kind::Text => icons::icon_colored(IconName::FileText, header_icon_size, NAVY),
+        Kind::Image => icons::icon_colored(IconName::Image, header_icon_size, NAVY),
+        Kind::File => {
+            if is_pdf {
+                icons::icon_colored(IconName::FileText, header_icon_size, RED)
+            } else {
+                icons::icon_colored(IconName::File, header_icon_size, NAVY)
+            }
+        }
+    };
+
+    let body = match &item.content {
+        Content::Text(text) => div()
+            .flex()
+            .flex_col()
+            .gap(pxu(8.))
+            .min_h_0()
+            .overflow_hidden()
+            .children(text.lines().take(3).map(|line| {
+                div()
+                    .text_size(pxu(20.))
+                    .text_color(c(BODY))
+                    .truncate()
+                    .child(line.chars().take(240).collect::<String>())
+                    .into_any_element()
+            }))
+            .into_any_element(),
+        Content::Files(files) => {
+            let max_show = 3usize;
+            let extra = files.len().saturating_sub(max_show);
+            div()
+                .flex()
+                .flex_col()
+                .gap(pxu(6.))
+                .min_h_0()
+                .overflow_hidden()
+                .children(files.iter().take(max_show).map(|path| {
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(pxu(18.))
+                        .text_color(c(BODY))
+                        .child(path.to_string_lossy().into_owned())
+                        .into_any_element()
+                }))
+                .when(extra > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(pxu(16.))
+                            .text_color(c(MUTED))
+                            .child(format!("… 另有 {extra} 个文件")),
+                    )
+                })
+                .into_any_element()
+        }
+        Content::Image(_) => div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(match image {
+                Some(gpui_img) => img(gpui_img)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .rounded(pxu(10.))
+                    .with_fallback(|| {
+                        icons::icon_colored(IconName::Image, 36., MUTED).into_any_element()
+                    })
+                    .into_any_element(),
+                None => icons::icon_colored(IconName::Image, 36., MUTED).into_any_element(),
+            })
+            .into_any_element(),
+    };
 
     div()
         .id("preview")
@@ -21,28 +106,23 @@ pub fn render(item: Item) -> impl IntoElement {
         .bg(c(PREVIEW_BG))
         .shadow_md()
         .px(pxu(28.))
-        .pt(pxu(26.))
-        .gap(pxu(16.))
+        .pt(pxu(if is_image { 18. } else { 26. }))
+        .pb(pxu(if is_image { 16. } else { 18. }))
+        .gap(pxu(if is_image { 12. } else { 16. }))
         .child(
             div()
                 .flex()
-                .items_start()
-                .gap(pxu(16.))
+                .items_center()
+                .gap(pxu(14.))
                 .child(
                     div()
-                        .size(pxu(76.))
-                        .rounded(pxu(18.))
-                        .bg(c(TILE_HEADER))
+                        .size(pxu(tile_size))
+                        .rounded(pxu(if is_image { 14. } else { 18. }))
+                        .bg(c(tile_bg))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(match kind {
-                            Kind::Link => {
-                                icons::icon_colored(IconName::Link, 34., NAVY).into_any_element()
-                            }
-                            Kind::Text => icons::icon_colored(IconName::FileText, 34., NAVY)
-                                .into_any_element(),
-                        }),
+                        .child(header_icon),
                 )
                 .child(
                     div()
@@ -58,26 +138,21 @@ pub fn render(item: Item) -> impl IntoElement {
                                 .text_size(pxu(21.))
                                 .text_color(c(INK))
                                 .child(item.title.clone()),
-                        ),
+                        )
+                        .when(!matches!(item.content, Content::Text(_)), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(pxu(15.))
+                                    .text_color(c(MUTED))
+                                    .child(item.meta()),
+                            )
+                        }),
                 ),
         )
         .child(div().w_full().h(pxu(1.)).bg(c(DIVIDER)))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(pxu(8.))
-                .min_h_0()
-                .overflow_hidden()
-                .children(item.text.lines().take(3).map(|line| {
-                    div()
-                        .text_size(pxu(20.))
-                        .text_color(c(BODY))
-                        .truncate()
-                        .child(line.chars().take(240).collect::<String>())
-                        .into_any_element()
-                })),
-        )
+        .child(body)
 }
 
 /// 预览卡四周的透明留白，用来容纳 `preview` 的阴影和箭头。
@@ -103,6 +178,7 @@ pub enum PreviewSide {
 #[derive(Default)]
 pub struct PreviewState {
     pub item: Option<Item>,
+    pub image: Option<Arc<gpui_kit::Image>>,
     pub side: PreviewSide,
 }
 
@@ -123,6 +199,7 @@ impl Render for PreviewWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let item = state.item.clone();
+        let image = state.image.clone();
         let side = state.side;
         let content_h = f32::from(window.viewport_size().height);
         let card_x = match side {
@@ -135,7 +212,7 @@ impl Render for PreviewWindow {
             .flex()
             .items_center()
             .pl(px(card_x))
-            .when_some(item, |this, item| this.child(render(item)))
+            .when_some(item, |this, item| this.child(render(item, image)))
             .child(deferred(arrow(side, card_x, content_h)))
     }
 }

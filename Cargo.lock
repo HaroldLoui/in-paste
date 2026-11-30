@@ -3425,6 +3425,7 @@ version = "0.2.0"
 dependencies = [
  "global-hotkey",
  "gpui-kit",
+ "image",
  "raw-window-handle",
  "tray-icon",
  "windows-sys 0.61.2",

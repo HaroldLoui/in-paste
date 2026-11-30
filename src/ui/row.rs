@@ -1,10 +1,12 @@
-//! 列表行：图标块、标题、meta、选中或悬停时的三个操作按钮。
+//! 列表行：图标块/图片缩略图、标题、meta、选中或悬停时的三个操作按钮。
+
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::core::{Item, Kind};
+use crate::core::{Content, Item, Kind};
 use crate::theme::*;
 use crate::ui::{icons, no_drag_div};
 
@@ -24,11 +26,18 @@ pub fn render(
     view: &Entity<crate::ui::app::UiApp>,
     pos: usize,
     item: &Item,
+    image: Option<Arc<gpui_kit::Image>>,
     selected: bool,
     hovered: bool,
 ) -> impl IntoElement {
-    let kind = item.kind;
-    let tile_bg = if selected { TILE_SELECTED } else { TILE_NORMAL };
+    let is_pdf = item.is_pdf();
+    let tile_bg = if selected {
+        TILE_SELECTED
+    } else if is_pdf {
+        TILE_PDF
+    } else {
+        TILE_NORMAL
+    };
     let id = item.id;
 
     let v_select = view.clone();
@@ -72,10 +81,11 @@ pub fn render(
                 .size(px(TILE))
                 .rounded(pxu(15.))
                 .bg(c(tile_bg))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(tile_content(kind)),
+                .child(tile_content(item, image)),
         )
         .child(
             div()
@@ -133,10 +143,29 @@ pub fn render(
         })
 }
 
-fn tile_content(kind: Kind) -> impl IntoElement {
-    match kind {
-        Kind::Link => icons::icon_colored(IconName::Link, 28., NAVY).into_any_element(),
-        Kind::Text => icons::icon_colored(IconName::FileText, 28., NAVY).into_any_element(),
+fn tile_content(item: &Item, image: Option<Arc<gpui_kit::Image>>) -> impl IntoElement {
+    match &item.content {
+        Content::Text(_) => match item.kind {
+            Kind::Link => icons::icon_colored(IconName::Link, 28., NAVY).into_any_element(),
+            _ => icons::icon_colored(IconName::FileText, 28., NAVY).into_any_element(),
+        },
+        Content::Files(_) => {
+            if item.is_pdf() {
+                icons::icon_colored(IconName::FileText, 28., RED).into_any_element()
+            } else {
+                icons::icon_colored(IconName::File, 28., NAVY).into_any_element()
+            }
+        }
+        Content::Image(_) => match image {
+            Some(gpui_img) => img(gpui_img)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(|| {
+                    icons::icon_colored(IconName::Image, 28., NAVY).into_any_element()
+                })
+                .into_any_element(),
+            None => icons::icon_colored(IconName::Image, 28., NAVY).into_any_element(),
+        },
     }
 }
 

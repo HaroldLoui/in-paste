@@ -1,12 +1,14 @@
 //! 应用状态机：剪贴板历史、选择/过滤、预览、窗口显隐与键盘导航。
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
-use crate::core::{History, Item};
+use crate::core::{Content, History, Item};
 use crate::platform::clipboard::{Clipboard, Event as ClipboardEvent};
 use crate::platform::hotkey::Hotkey;
 use crate::platform::single_instance::Instance;
@@ -53,6 +55,7 @@ pub struct UiApp {
     hotkey: Option<Hotkey>,
     hotkey_error: Option<String>,
     clipboard: Option<Clipboard>,
+    images: HashMap<u64, Arc<gpui_kit::Image>>,
     error: Option<String>,
     copying: bool,
     panel_visible: bool,
@@ -118,6 +121,7 @@ impl UiApp {
             hotkey,
             hotkey_error,
             clipboard,
+            images: HashMap::new(),
             error,
             copying: false,
             panel_visible: true,
@@ -312,9 +316,11 @@ impl UiApp {
         };
         let (x, y, side) = self.preview_placement(pos);
 
+        let image = self.image_for(&item.content);
         self.preview_state.update(cx, |state, cx| {
-            if state.item.as_ref() != Some(&item) || state.side != side {
+            if state.item.as_ref() != Some(&item) || state.side != side || state.image != image {
                 state.item = Some(item);
+                state.image = image;
                 state.side = side;
                 cx.notify();
             }
@@ -386,7 +392,7 @@ impl UiApp {
                     return;
                 };
                 let result = match &self.clipboard {
-                    Some(clipboard) => clipboard.copy(id, item.text.clone()),
+                    Some(clipboard) => clipboard.copy(id, item.content.clone()),
                     None => Err(std::io::Error::other("剪贴板监听未就绪")),
                 };
                 match result {
@@ -398,7 +404,10 @@ impl UiApp {
                 }
             }
             row::RowAction::Pin => self.history.toggle_pin(id),
-            row::RowAction::Delete => self.history.remove(id),
+            row::RowAction::Delete => {
+                self.history.remove(id);
+                self.sync_images(cx);
+            }
         }
         self.hovered = None;
         self.reconcile_selection(cx);
@@ -541,14 +550,46 @@ impl UiApp {
         cx.notify();
     }
 
+    fn image_for(&self, content: &Content) -> Option<Arc<gpui_kit::Image>> {
+        match content {
+            Content::Image(image) => self.images.get(&image.hash).cloned(),
+            _ => None,
+        }
+    }
+
+    fn sync_images(&mut self, cx: &mut Context<Self>) {
+        let mut active = HashSet::new();
+        for item in &self.history.items {
+            if let Content::Image(data) = &item.content {
+                active.insert(data.hash);
+                self.images.entry(data.hash).or_insert_with(|| {
+                    Arc::new(gpui_kit::Image {
+                        format: gpui_kit::ImageFormat::Png,
+                        bytes: data.png.to_vec(),
+                        id: data.hash,
+                    })
+                });
+            }
+        }
+        self.images.retain(|hash, image| {
+            if active.contains(hash) {
+                true
+            } else {
+                image.clone().remove_asset(cx);
+                false
+            }
+        });
+    }
+
     // ---------------------------------------------------------------- 剪贴板与平台事件轮询
 
     /// 后台线程做剪贴板读写，UI 线程只消费结果。
     fn poll(&mut self, instance: &Instance, cx: &mut Context<Self>) {
         while let Some(event) = self.clipboard.as_ref().and_then(Clipboard::take_event) {
             match event {
-                ClipboardEvent::Text(text) => {
-                    self.history.capture(text);
+                ClipboardEvent::Captured(content) => {
+                    self.history.capture(content);
+                    self.sync_images(cx);
                     self.hovered = None;
                     self.error = None;
                     self.reconcile_selection(cx);
@@ -557,7 +598,8 @@ impl UiApp {
                     self.copying = false;
                     self.error = None;
                     if let Some(item) = self.history.items.iter().find(|item| item.id == id) {
-                        self.history.capture(item.text.to_string());
+                        self.history.capture(item.content.clone());
+                        self.sync_images(cx);
                     }
                     self.set_panel_visible(false, cx);
                 }
@@ -672,7 +714,7 @@ impl UiApp {
                             .text_size(pxu(17.))
                             .text_color(c(MUTED))
                             .child(if self.history.items.is_empty() {
-                                "复制文本或链接后，记录会显示在这里"
+                                "复制文本、链接、图片或文件后，记录会显示在这里"
                             } else {
                                 "没有匹配的剪贴板记录"
                             })
@@ -689,9 +731,11 @@ impl UiApp {
                             .mt(px(offset))
                             .children(visible.iter().enumerate().map(|(pos, &real)| {
                                 let item = &self.history.items[real];
+                                let image = self.image_for(&item.content);
                                 let is_sel = selected == Some(item.id);
                                 let is_hovered = self.hovered == Some(pos);
-                                row::render(&this, pos, item, is_sel, is_hovered).into_any_element()
+                                row::render(&this, pos, item, image, is_sel, is_hovered)
+                                    .into_any_element()
                             }))
                             .into_any_element(),
                     ]

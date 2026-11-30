@@ -267,18 +267,52 @@ impl Drop for GlobalMemory {
 
 fn png_clipboard_format() -> u32 {
     static FORMAT: OnceLock<u32> = OnceLock::new();
-    *FORMAT.get_or_init(|| {
-        const PNG_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
-        unsafe { RegisterClipboardFormatW(PNG_NAME.as_ptr()) }
-    })
+    registered_format(&FORMAT, "PNG").unwrap_or(0)
 }
 
 fn preferred_drop_effect_format() -> u32 {
     static FORMAT: OnceLock<u32> = OnceLock::new();
-    *FORMAT.get_or_init(|| {
-        let name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
-        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
-    })
+    registered_format(&FORMAT, "Preferred DropEffect").unwrap_or(0)
+}
+
+fn registered_format(cache: &OnceLock<u32>, name: &str) -> io::Result<u32> {
+    if let Some(&format) = cache.get() {
+        return Ok(format);
+    }
+    let wide_name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let format = unsafe { RegisterClipboardFormatW(wide_name.as_ptr()) };
+    if format == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = cache.set(format);
+    Ok(format)
+}
+
+fn excludes_clipboard_history() -> io::Result<bool> {
+    static EXCLUDE: OnceLock<u32> = OnceLock::new();
+    static CAN_INCLUDE: OnceLock<u32> = OnceLock::new();
+    let exclude = registered_format(&EXCLUDE, "ExcludeClipboardContentFromMonitorProcessing")?;
+    if unsafe { IsClipboardFormatAvailable(exclude) } != 0 {
+        return Ok(true);
+    }
+
+    let can_include = registered_format(&CAN_INCLUDE, "CanIncludeInClipboardHistory")?;
+    if unsafe { IsClipboardFormatAvailable(can_include) } == 0 {
+        return Ok(false);
+    }
+
+    // 标记存在时只有有效的 DWORD 1 明确允许保存，读不到标记也跳过内容。
+    let memory = unsafe { GetClipboardData(can_include) };
+    if memory.is_null() || unsafe { GlobalSize(memory) } < size_of::<u32>() {
+        return Ok(true);
+    }
+    let pointer = unsafe { GlobalLock(memory) };
+    if pointer.is_null() {
+        return Ok(true);
+    }
+    let value = u32::from_le(unsafe { pointer.cast::<u32>().read_unaligned() });
+    unsafe { GlobalUnlock(memory) };
+    Ok(value != 1)
 }
 
 type ClipboardEntry = (u32, GlobalMemory);
@@ -442,6 +476,9 @@ fn read_clipboard(hwnd: isize) -> io::Result<(u32, Option<Content>)> {
     // 历史回写使用主窗作为 owner，跳过自身写入，包括仅写入了兼容格式的情况。
     if unsafe { GetClipboardOwner() } as isize == hwnd {
         return Ok((sequence, None));
+    }
+    if excludes_clipboard_history()? {
+        return Ok((unsafe { GetClipboardSequenceNumber() }, None));
     }
 
     let content = capture_content(|format| {

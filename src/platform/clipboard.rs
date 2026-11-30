@@ -398,19 +398,77 @@ enum RawClipboard {
     Dib(Vec<u8>),
 }
 
-fn read_clipboard(hwnd: isize) -> io::Result<(u32, isize, Option<Content>)> {
-    let opened = OpenedClipboard::open(hwnd)?;
-    let raw = read_raw_clipboard()?;
-    // 在 CloseClipboard 前取序列号，避免把随后发生的外部写入当作本次内容。
-    let sequence = unsafe { GetClipboardSequenceNumber() };
-    let owner = unsafe { GetClipboardOwner() } as isize;
-    drop(opened);
+#[derive(Clone, Copy)]
+enum CaptureFormat {
+    Png,
+    DibV5,
+    Dib,
+    Files,
+    Text,
+}
 
+enum Candidate {
+    Current(io::Result<Option<RawClipboard>>),
+    Superseded,
+}
+
+fn read_clipboard(hwnd: isize) -> io::Result<(u32, isize, Option<Content>)> {
+    let mut opened = Some(OpenedClipboard::open(hwnd)?);
+    let mut sequence = unsafe { GetClipboardSequenceNumber() };
+    let owner = unsafe { GetClipboardOwner() } as isize;
+
+    let content = capture_content(|format| {
+        if opened.is_none() {
+            let next = OpenedClipboard::open(hwnd)?;
+            if unsafe { GetClipboardSequenceNumber() } != sequence {
+                mark_changed();
+                return Ok(Candidate::Superseded);
+            }
+            opened = Some(next);
+        }
+        let raw = read_raw_format(format);
+        // 延迟渲染可能改变序列号。关锁前取值，回退时只处理同一份内容。
+        sequence = unsafe { GetClipboardSequenceNumber() };
+        if matches!(&raw, Ok(Some(_))) {
+            drop(opened.take());
+        }
+        Ok(Candidate::Current(raw))
+    })?;
+    Ok((sequence, owner, content))
+}
+
+fn capture_content(
+    mut read: impl FnMut(CaptureFormat) -> io::Result<Candidate>,
+) -> io::Result<Option<Content>> {
+    use CaptureFormat::*;
+
+    // 一些应用复制图片时也提供临时文件路径或文本，优先保留实际的像素。
+    let mut failure: Option<io::Error> = None;
+    for format in [Png, DibV5, Dib, Files, Text] {
+        let Candidate::Current(raw) = read(format)? else {
+            return Ok(None);
+        };
+        match raw.and_then(|raw| raw.map(decode_content).transpose()) {
+            Ok(Some(content)) => return Ok(Some(content)),
+            Ok(None) => {}
+            Err(error) => {
+                if failure.as_ref().is_none_or(|previous| {
+                    previous.kind() == io::ErrorKind::InvalidData
+                        && error.kind() != io::ErrorKind::InvalidData
+                }) {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+fn decode_content(raw: RawClipboard) -> io::Result<Content> {
     let content = match raw {
-        None => None,
-        Some(RawClipboard::Files(files)) => Some(Content::Files(files)),
-        Some(RawClipboard::Text(text)) => Some(Content::Text(Arc::from(text))),
-        Some(RawClipboard::Png(bytes)) => {
+        RawClipboard::Files(files) => Content::Files(files),
+        RawClipboard::Text(text) => Content::Text(Arc::from(text)),
+        RawClipboard::Png(bytes) => {
             let image =
                 image::load_from_memory_with_format(&bytes, ImageFormat::Png).map_err(|error| {
                     io::Error::new(
@@ -418,14 +476,14 @@ fn read_clipboard(hwnd: isize) -> io::Result<(u32, isize, Option<Content>)> {
                         format!("剪贴板 PNG 无效：{error}"),
                     )
                 })?;
-            Some(Content::Image(ImageData {
+            Content::Image(ImageData {
                 hash: hash_bytes(&bytes),
                 width: image.width(),
                 height: image.height(),
                 png: Arc::from(bytes),
-            }))
+            })
         }
-        Some(RawClipboard::Dib(dib)) => {
+        RawClipboard::Dib(dib) => {
             let (png, width, height) = dib_to_png(&dib)?;
             if png.len() > MAX_IMAGE_BYTES {
                 return Err(io::Error::new(
@@ -433,49 +491,44 @@ fn read_clipboard(hwnd: isize) -> io::Result<(u32, isize, Option<Content>)> {
                     "图片超过 16 MiB，未保存",
                 ));
             }
-            Some(Content::Image(ImageData {
+            Content::Image(ImageData {
                 hash: hash_bytes(&png),
                 width,
                 height,
                 png: Arc::from(png),
-            }))
+            })
         }
     };
-    Ok((sequence, owner, content))
+    Ok(content)
 }
 
-fn read_raw_clipboard() -> io::Result<Option<RawClipboard>> {
-    if unsafe { IsClipboardFormatAvailable(CF_HDROP as u32) } != 0
-        && let Some(files) = read_hdrop()?
-    {
-        return Ok(Some(RawClipboard::Files(files)));
+fn read_raw_format(format: CaptureFormat) -> io::Result<Option<RawClipboard>> {
+    let id = match format {
+        CaptureFormat::Png => png_clipboard_format(),
+        CaptureFormat::DibV5 => CF_DIBV5 as u32,
+        CaptureFormat::Dib => CF_DIB as u32,
+        CaptureFormat::Files => CF_HDROP as u32,
+        CaptureFormat::Text => CF_UNICODETEXT as u32,
+    };
+    if id == 0 || unsafe { IsClipboardFormatAvailable(id) } == 0 {
+        return Ok(None);
     }
 
-    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) } != 0 {
-        let text = read_unicode_text()?;
-        if !text.is_empty() {
-            return Ok(Some(RawClipboard::Text(text)));
+    match format {
+        CaptureFormat::Png => {
+            let bytes = read_clipboard_bytes(id, MAX_IMAGE_BYTES, "图片超过 16 MiB，未保存")?;
+            Ok(Some(RawClipboard::Png(bytes)))
+        }
+        CaptureFormat::DibV5 | CaptureFormat::Dib => {
+            let bytes = read_clipboard_bytes(id, MAX_RAW_DIB_BYTES, "图片超过上限，未保存")?;
+            Ok(Some(RawClipboard::Dib(bytes)))
+        }
+        CaptureFormat::Files => Ok(read_hdrop()?.map(RawClipboard::Files)),
+        CaptureFormat::Text => {
+            let text = read_unicode_text()?;
+            Ok((!text.is_empty()).then_some(RawClipboard::Text(text)))
         }
     }
-
-    let png_fmt = png_clipboard_format();
-    if png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt) } != 0 {
-        let bytes = read_clipboard_bytes(png_fmt, MAX_IMAGE_BYTES, "图片超过 16 MiB，未保存")?;
-        return Ok(Some(RawClipboard::Png(bytes)));
-    }
-
-    if unsafe { IsClipboardFormatAvailable(CF_DIBV5 as u32) } != 0 {
-        let bytes =
-            read_clipboard_bytes(CF_DIBV5 as u32, MAX_RAW_DIB_BYTES, "图片超过上限，未保存")?;
-        return Ok(Some(RawClipboard::Dib(bytes)));
-    }
-
-    if unsafe { IsClipboardFormatAvailable(CF_DIB as u32) } != 0 {
-        let bytes = read_clipboard_bytes(CF_DIB as u32, MAX_RAW_DIB_BYTES, "图片超过上限，未保存")?;
-        return Ok(Some(RawClipboard::Dib(bytes)));
-    }
-
-    Ok(None)
 }
 
 fn read_hdrop() -> io::Result<Option<Vec<PathBuf>>> {
@@ -865,6 +918,62 @@ fn extract_channel(pixel: u32, mask: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_image_over_file_paths_and_text() {
+        let (png, _, _) = encode_png(DynamicImage::ImageRgba8(RgbaImage::new(1, 1))).unwrap();
+        let content = capture_content(|format| {
+            let raw = match format {
+                CaptureFormat::Png => RawClipboard::Png(png.clone()),
+                CaptureFormat::Files => RawClipboard::Files(vec![PathBuf::from("image.png")]),
+                CaptureFormat::Text => RawClipboard::Text("image.png".into()),
+                _ => return Ok(Candidate::Current(Ok(None))),
+            };
+            Ok(Candidate::Current(Ok(Some(raw))))
+        })
+        .unwrap();
+
+        assert!(matches!(content, Some(Content::Image(_))));
+    }
+
+    #[test]
+    fn falls_back_to_dib_when_png_cannot_be_decoded() {
+        let dib = rgba_to_dib(&RgbaImage::new(2, 1));
+        let content = capture_content(|format| {
+            let raw = match format {
+                CaptureFormat::Png => Some(RawClipboard::Png(vec![0])),
+                CaptureFormat::Dib => Some(RawClipboard::Dib(dib.clone())),
+                _ => None,
+            };
+            Ok(Candidate::Current(Ok(raw)))
+        })
+        .unwrap();
+
+        assert!(matches!(
+            content,
+            Some(Content::Image(ImageData {
+                width: 2,
+                height: 1,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn image_path_without_pixels_is_a_file() {
+        let image_path = PathBuf::from("image.png");
+        let content = capture_content(|format| {
+            let raw = match format {
+                CaptureFormat::Files => Some(RawClipboard::Files(vec![image_path.clone()])),
+                CaptureFormat::Text => Some(RawClipboard::Text("image.png".into())),
+                _ => None,
+            };
+            Ok(Candidate::Current(Ok(raw)))
+        })
+        .unwrap();
+
+        assert_eq!(content, Some(Content::Files(vec![image_path])));
+    }
 
     #[test]
     fn rgba_dib_roundtrip_preserves_pixels_and_alpha() {

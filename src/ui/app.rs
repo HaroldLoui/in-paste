@@ -353,6 +353,34 @@ impl UiApp {
         cx.notify();
     }
 
+    pub fn toggle_capture_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(clipboard) = &mut self.clipboard {
+            if let Err(error) = clipboard.set_capture_paused(!clipboard.capture_paused()) {
+                self.error = Some(format!("无法切换剪贴板采集状态：{error}"));
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        if let Some(clipboard) = &mut self.clipboard
+            && let Err(error) = clipboard.discard_pending_captures()
+        {
+            self.error = Some(format!("剪贴板采集已停止：{error}"));
+        }
+        self.history.clear();
+        self.selected = None;
+        self.hovered = None;
+        self.scroll = 0.0;
+        self.preview_state.update(cx, |state, cx| {
+            *state = PreviewState::default();
+            cx.notify();
+        });
+        self.sync_images(cx);
+        self.refresh_preview(cx);
+        cx.notify();
+    }
+
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.view = View::Settings;
         self.selected = None;
@@ -649,6 +677,7 @@ impl UiApp {
         let visible = self.visible(&q);
         let selected = self.selected;
         let pinned = self.pinned;
+        let capture_paused = self.clipboard.as_ref().map(Clipboard::capture_paused);
         let tab = self.tab;
         let scroll = self.scroll;
         let view_kind = self.view;
@@ -718,11 +747,15 @@ impl UiApp {
                             .justify_center()
                             .text_size(pxu(17.))
                             .text_color(c(MUTED))
-                            .child(if self.history.items.is_empty() {
-                                "复制文本、链接、图片或文件后，记录会显示在这里"
-                            } else {
-                                "没有匹配的剪贴板记录"
-                            })
+                            .child(
+                                if self.history.items.is_empty() && capture_paused == Some(true) {
+                                    "剪贴板采集已暂停"
+                                } else if self.history.items.is_empty() {
+                                    "复制文本、链接、图片或文件后，记录会显示在这里"
+                                } else {
+                                    "没有匹配的剪贴板记录"
+                                },
+                            )
                             .into_any_element(),
                     ]
                 } else {
@@ -754,6 +787,8 @@ impl UiApp {
                     cx,
                     pinned,
                     self.hotkey_error.as_deref(),
+                    capture_paused,
+                    !self.history.items.is_empty(),
                 ));
             }
         }

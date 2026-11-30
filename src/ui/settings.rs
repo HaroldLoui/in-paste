@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
@@ -17,8 +18,13 @@ pub fn render_with_state(
     cx: &App,
     pinned: bool,
     hotkey_error: Option<&str>,
+    capture_paused: Option<bool>,
+    has_history: bool,
 ) -> impl IntoElement {
     let v_pin = view.clone();
+    let v_pause = view.clone();
+    let v_clear = view.clone();
+    let v_exit = view.clone();
 
     div()
         .id("settings")
@@ -79,10 +85,30 @@ pub fn render_with_state(
                             cx.notify();
                         });
                     },
-                )),
+                ))
+                .children(capture_paused.map(|paused| {
+                    switch_row("pause-capture", "暂停剪贴板采集", paused, move |cx| {
+                        v_pause.update(cx, |this, cx| this.toggle_capture_pause(cx));
+                    })
+                })),
         )
         .child(div().mt(pxu(20.)).w_full().h(pxu(1.)).bg(c(DIVIDER)))
-        .child(exit_row(view, cx))
+        .child(
+            div()
+                .mt(pxu(16.))
+                .child(action_row(
+                    "clear-history",
+                    "清空历史",
+                    has_history,
+                    cx,
+                    move |cx| {
+                        v_clear.update(cx, |this, cx| this.clear_history(cx));
+                    },
+                ))
+                .child(action_row("exit", "退出 in-paste", true, cx, move |cx| {
+                    v_exit.update(cx, |this, cx| this.exit(cx));
+                })),
+        )
         .child(
             div()
                 .mt_auto()
@@ -144,10 +170,15 @@ fn header(view: &Entity<crate::ui::app::UiApp>, cx: &App) -> impl IntoElement {
         )
 }
 
-fn exit_row(view: &Entity<crate::ui::app::UiApp>, cx: &App) -> impl IntoElement {
-    let v_exit = view.clone();
-    no_drag_div("btn-exit").mt(pxu(16.)).w_full().child(
-        Button::new("button-exit")
+fn action_row(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    cx: &App,
+    on_click: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    no_drag_div(id).w_full().child(
+        Button::new(id)
             .custom(
                 ButtonCustomVariant::new(cx)
                     .color(rgba8(0, 0, 0, 0).into())
@@ -155,6 +186,7 @@ fn exit_row(view: &Entity<crate::ui::app::UiApp>, cx: &App) -> impl IntoElement 
                     .hover(c(TILE_NORMAL).into())
                     .active(c(PILL).into()),
             )
+            .disabled(!enabled)
             .w_full()
             .h(pxu(52.))
             .px(pxu(0.))
@@ -164,11 +196,11 @@ fn exit_row(view: &Entity<crate::ui::app::UiApp>, cx: &App) -> impl IntoElement 
                     .w_full()
                     .text_size(pxu(20.))
                     .text_color(c(RED))
-                    .child("退出 in-paste"),
+                    .child(label),
             )
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                v_exit.update(cx, |this, cx| this.exit(cx));
+                on_click(cx);
             }),
     )
 }

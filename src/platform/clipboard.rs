@@ -58,29 +58,55 @@ pub enum Event {
     WorkerStopped,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CaptureState {
+    revision: u64,
+    paused: bool,
+}
+
+enum Command {
+    Copy(u64, Content),
+    ResetCapture(CaptureState, u32),
+}
+
+struct WorkerEvent {
+    event: Event,
+    capture_revision: Option<u64>,
+}
+
 pub struct Clipboard {
-    commands: Sender<(u64, Content)>,
-    events: Receiver<Event>,
+    commands: Sender<Command>,
+    events: Receiver<WorkerEvent>,
+    capture: CaptureState,
 }
 
 impl Clipboard {
     pub fn install(hwnd: isize) -> io::Result<Self> {
         let mut listener = Listener::install(hwnd)?;
-        let (commands, requests) = mpsc::channel::<(u64, Content)>();
+        let (commands, requests) = mpsc::channel();
         let (responses, events) = mpsc::channel();
         std::thread::Builder::new()
             .name("clipboard".into())
             .spawn(move || {
                 loop {
                     match requests.recv_timeout(Duration::from_millis(50)) {
-                        Ok((id, content)) => {
+                        Ok(Command::Copy(id, content)) => {
                             let event = match listener.write_content(&content) {
                                 Ok(()) => Event::Copied(id),
                                 Err(error) => Event::CopyError(format!("复制失败：{error}")),
                             };
-                            if responses.send(event).is_err() {
+                            if responses
+                                .send(WorkerEvent {
+                                    event,
+                                    capture_revision: None,
+                                })
+                                .is_err()
+                            {
                                 break;
                             }
+                        }
+                        Ok(Command::ResetCapture(state, sequence)) => {
+                            listener.reset_capture(state, sequence);
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
@@ -91,32 +117,75 @@ impl Clipboard {
                         Err(error) => Some(Event::ReadError(format!("读取剪贴板失败：{error}"))),
                     };
                     if let Some(event) = event
-                        && responses.send(event).is_err()
+                        && responses
+                            .send(WorkerEvent {
+                                event,
+                                capture_revision: Some(listener.capture.revision),
+                            })
+                            .is_err()
                     {
                         break;
                     }
                 }
             })?;
-        Ok(Self { commands, events })
+        Ok(Self {
+            commands,
+            events,
+            capture: CaptureState::default(),
+        })
     }
 
     pub fn copy(&self, id: u64, content: Content) -> io::Result<()> {
+        self.send(Command::Copy(id, content))
+    }
+
+    pub fn capture_paused(&self) -> bool {
+        self.capture.paused
+    }
+
+    pub fn set_capture_paused(&mut self, paused: bool) -> io::Result<()> {
+        self.reset_capture(paused)
+    }
+
+    pub fn discard_pending_captures(&mut self) -> io::Result<()> {
+        self.reset_capture(self.capture.paused)
+    }
+
+    fn reset_capture(&mut self, paused: bool) -> io::Result<()> {
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        self.capture = CaptureState {
+            revision: self.capture.revision + 1,
+            paused,
+        };
+        self.send(Command::ResetCapture(self.capture, sequence))
+    }
+
+    fn send(&self, command: Command) -> io::Result<()> {
         self.commands
-            .send((id, content))
+            .send(command)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "剪贴板工作线程已退出"))
     }
 
     pub fn take_event(&self) -> Option<Event> {
-        match self.events.try_recv() {
-            Ok(event) => Some(event),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Event::WorkerStopped),
+        loop {
+            match self.events.try_recv() {
+                Ok(message) => {
+                    if message.capture_revision.is_none_or(|revision| {
+                        revision == self.capture.revision && !self.capture.paused
+                    }) {
+                        return Some(message.event);
+                    }
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some(Event::WorkerStopped),
+            }
         }
     }
 }
 
 struct Listener {
     hwnd: isize,
+    capture: CaptureState,
     pending: bool,
     last_sequence: Option<u32>,
     retry_started: Option<Instant>,
@@ -130,6 +199,7 @@ impl Listener {
         }
         Ok(Self {
             hwnd,
+            capture: CaptureState::default(),
             pending: true,
             last_sequence: None,
             retry_started: None,
@@ -137,8 +207,20 @@ impl Listener {
         })
     }
 
+    fn reset_capture(&mut self, state: CaptureState, sequence: u32) {
+        self.capture = state;
+        // 暂停期间或清空当时的剪贴板不进历史，随后复制的新内容可正常采集。
+        self.last_sequence = Some(sequence);
+        self.pending = !state.paused;
+        self.retry_started = None;
+        self.retry_at = Instant::now();
+    }
+
     /// `None` 表示没有新内容。调用者每 50ms 轮询，不在此处 sleep。
     pub fn poll(&mut self) -> io::Result<Option<Content>> {
+        if self.capture.paused {
+            return Ok(None);
+        }
         if CHANGED.swap(false, Ordering::AcqRel) {
             self.pending = true;
         }
@@ -1084,10 +1166,83 @@ mod tests {
     fn worker_disconnect_is_distinct_from_an_empty_event_queue() {
         let (commands, _requests) = mpsc::channel();
         let (response, events) = mpsc::channel();
-        let clipboard = Clipboard { commands, events };
+        let clipboard = Clipboard {
+            commands,
+            events,
+            capture: CaptureState::default(),
+        };
         assert!(clipboard.take_event().is_none());
         drop(response);
         assert!(matches!(clipboard.take_event(), Some(Event::WorkerStopped)));
+    }
+
+    #[test]
+    fn pause_resume_and_clear_discard_queued_captures() {
+        let (commands, requests) = mpsc::channel();
+        let (responses, events) = mpsc::channel();
+        let mut clipboard = Clipboard {
+            commands,
+            events,
+            capture: CaptureState::default(),
+        };
+        let send_capture = |revision, text| {
+            responses
+                .send(WorkerEvent {
+                    event: Event::Captured(Content::Text(Arc::from(text))),
+                    capture_revision: Some(revision),
+                })
+                .unwrap();
+        };
+
+        send_capture(0, "before pause");
+        clipboard.set_capture_paused(true).unwrap();
+        assert!(clipboard.take_event().is_none());
+        clipboard.set_capture_paused(false).unwrap();
+        send_capture(0, "late capture");
+        send_capture(2, "before clear");
+        clipboard.discard_pending_captures().unwrap();
+        send_capture(3, "after clear");
+        responses
+            .send(WorkerEvent {
+                event: Event::Copied(7),
+                capture_revision: None,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            requests.recv().unwrap(),
+            Command::ResetCapture(
+                CaptureState {
+                    revision: 1,
+                    paused: true
+                },
+                _
+            )
+        ));
+        assert!(matches!(
+            requests.recv().unwrap(),
+            Command::ResetCapture(
+                CaptureState {
+                    revision: 2,
+                    paused: false
+                },
+                _
+            )
+        ));
+        assert!(matches!(
+            requests.recv().unwrap(),
+            Command::ResetCapture(
+                CaptureState {
+                    revision: 3,
+                    paused: false
+                },
+                _
+            )
+        ));
+        assert!(
+            matches!(clipboard.take_event(), Some(Event::Captured(Content::Text(text))) if &*text == "after clear")
+        );
+        assert!(matches!(clipboard.take_event(), Some(Event::Copied(7))));
     }
 
     #[test]

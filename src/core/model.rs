@@ -176,6 +176,10 @@ impl History {
         self.items.retain(|item| item.id != id);
     }
 
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
     fn sort(&mut self) {
         self.items.sort_by_key(|item| {
             (
@@ -314,6 +318,18 @@ mod tests {
         assert_eq!(history.items[0].id, id);
         history.remove(id);
         assert_eq!(history.items[0].content, text("second"));
+    }
+
+    #[test]
+    fn clearing_history_removes_pins_and_keeps_record_ids_unique() {
+        let mut history = History::default();
+        history.capture(text("pinned"));
+        let id = history.items[0].id;
+        history.toggle_pin(id);
+        history.clear();
+        assert!(history.items.is_empty());
+        history.capture(text("new"));
+        assert_ne!(history.items[0].id, id);
     }
 
     #[test]

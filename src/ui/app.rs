@@ -608,6 +608,11 @@ impl UiApp {
                     self.error = Some(error);
                 }
                 ClipboardEvent::ReadError(error) => self.error = Some(error),
+                ClipboardEvent::WorkerStopped => {
+                    self.clipboard = None;
+                    self.copying = false;
+                    self.error = Some("剪贴板后台线程已停止，请重启 in-paste".into());
+                }
             }
             cx.notify();
         }

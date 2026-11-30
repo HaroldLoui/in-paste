@@ -7,12 +7,12 @@ use std::io::{self, Cursor};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use image::codecs::bmp::BmpDecoder;
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BI_JPEG, BI_PNG, BI_RGB, BI_RLE4, BI_RLE8, BITMAPINFOHEADER,
@@ -52,6 +52,7 @@ pub enum Event {
     Copied(u64),
     ReadError(String),
     CopyError(String),
+    WorkerStopped,
 }
 
 pub struct Clipboard {
@@ -115,7 +116,11 @@ impl Clipboard {
     }
 
     pub fn take_event(&self) -> Option<Event> {
-        self.events.try_recv().ok()
+        match self.events.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Event::WorkerStopped),
+        }
     }
 }
 
@@ -377,9 +382,7 @@ fn prepare_image_entries(image_data: &ImageData) -> io::Result<Vec<(u32, GlobalM
             "图片超过 16 MiB，无法写入剪贴板",
         ));
     }
-    let decoded = image::load_from_memory_with_format(&image_data.png, ImageFormat::Png).map_err(
-        |error| io::Error::new(io::ErrorKind::InvalidInput, format!("无效图片：{error}")),
-    )?;
+    let decoded = decode_image(&image_data.png, ImageFormat::Png)?;
     let dib = rgba_to_dib(&decoded.to_rgba8());
 
     let mut entries = Vec::with_capacity(2);
@@ -469,13 +472,7 @@ fn decode_content(raw: RawClipboard) -> io::Result<Content> {
         RawClipboard::Files(files) => Content::Files(files),
         RawClipboard::Text(text) => Content::Text(Arc::from(text)),
         RawClipboard::Png(bytes) => {
-            let image =
-                image::load_from_memory_with_format(&bytes, ImageFormat::Png).map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("剪贴板 PNG 无效：{error}"),
-                    )
-                })?;
+            let image = decode_image(&bytes, ImageFormat::Png)?;
             Content::Image(ImageData {
                 hash: hash_bytes(&bytes),
                 width: image.width(),
@@ -653,15 +650,7 @@ fn dib_to_png(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
     let width = width_i32 as u32;
     let height = height_i32.unsigned_abs();
     let top_down = height_i32 < 0;
-    if width > MAX_IMAGE_DIM
-        || height > MAX_IMAGE_DIM
-        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "图片尺寸过大，未保存",
-        ));
-    }
+    check_image_dimensions((width, height))?;
 
     let planes = u16::from_le_bytes(dib[12..14].try_into().unwrap());
     if planes != 1 {
@@ -680,14 +669,7 @@ fn dib_to_png(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
         } else {
             ImageFormat::Jpeg
         };
-        let image = image::load_from_memory_with_format(&dib[bi_size as usize..], format).map_err(
-            |error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("剪贴板内嵌图片无效：{error}"),
-                )
-            },
-        )?;
+        let image = decode_image(&dib[bi_size as usize..], format)?;
         return encode_png(image);
     }
 
@@ -695,7 +677,9 @@ fn dib_to_png(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
         return decode_bmp_dib_fallback(dib);
     }
 
-    if (compression != BI_RGB && compression != BI_BITFIELDS) || !matches!(bit_count, 16 | 24 | 32)
+    if (compression != BI_RGB && compression != BI_BITFIELDS)
+        || !matches!(bit_count, 16 | 24 | 32)
+        || (compression == BI_BITFIELDS && bit_count == 24)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -746,30 +730,32 @@ fn dib_to_png(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
         };
         (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, a_mask, 0)
     };
+    validate_color_masks(bit_count, [r_mask, g_mask, b_mask, a_mask])?;
 
-    let palette_bytes = (clr_used as usize).saturating_mul(4);
+    let invalid_offset = || io::Error::new(io::ErrorKind::InvalidData, "剪贴板 DIB 偏移溢出");
+    let palette_bytes = (clr_used as usize)
+        .checked_mul(4)
+        .ok_or_else(invalid_offset)?;
     let stride = (width as usize * bit_count as usize).div_ceil(32) * 4;
     let pixel_bytes = stride
         .checked_mul(height as usize)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "图片尺寸溢出"))?;
-
-    let mut pixel_offset = bi_size as usize + extra_masks + palette_bytes;
-    if bi_size >= 52
-        && compression == BI_BITFIELDS
-        && dib.len() == bi_size as usize + 12 + palette_bytes + pixel_bytes
+        .ok_or_else(invalid_offset)?;
+    let mut pixel_offset = (bi_size as usize + extra_masks)
+        .checked_add(palette_bytes)
+        .ok_or_else(invalid_offset)?;
+    let mut pixels_end = pixel_offset
+        .checked_add(pixel_bytes)
+        .ok_or_else(invalid_offset)?;
+    if bi_size >= 52 && compression == BI_BITFIELDS && dib.len().checked_sub(pixels_end) == Some(12)
     {
         // 部分写入方会在 V4/V5 头后再追加 12 字节掩码。
-        pixel_offset = bi_size as usize + 12 + palette_bytes;
+        pixel_offset += 12;
+        pixels_end = dib.len();
     }
 
-    if dib.len() < pixel_offset + pixel_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "剪贴板 DIB 像素数据不完整",
-        ));
-    }
-
-    let pixels = &dib[pixel_offset..pixel_offset + pixel_bytes];
+    let pixels = dib
+        .get(pixel_offset..pixels_end)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "剪贴板 DIB 像素数据不完整"))?;
     let mut rgba = RgbaImage::new(width, height);
     let mut any_nonzero_alpha = false;
     let check_implicit_alpha = bit_count == 32 && compression == BI_RGB && a_mask == 0;
@@ -835,19 +821,46 @@ fn dib_to_png(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
 }
 
 fn decode_bmp_dib_fallback(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
-    let decoder = BmpDecoder::new_without_file_header(Cursor::new(dib)).map_err(|error| {
-        io::Error::new(
+    let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(dib)).map_err(image_error)?;
+    decoder.set_limits(image_limits()).map_err(image_error)?;
+    encode_png(decode_pixels(decoder)?)
+}
+
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits
+}
+
+fn check_image_dimensions((width, height): (u32, u32)) -> io::Result<()> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("剪贴板 DIB 无效：{error}"),
-        )
-    })?;
-    let image = DynamicImage::from_decoder(decoder).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("剪贴板 DIB 解码失败：{error}"),
-        )
-    })?;
-    encode_png(image)
+            "剪贴板图片尺寸无效或过大",
+        ));
+    }
+    image_limits()
+        .check_dimensions(width, height)
+        .map_err(image_error)
+}
+
+fn decode_image(bytes: &[u8], format: ImageFormat) -> io::Result<DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(image_limits());
+    decode_pixels(reader.into_decoder().map_err(image_error)?)
+}
+
+fn decode_pixels(decoder: impl ImageDecoder) -> io::Result<DynamicImage> {
+    check_image_dimensions(decoder.dimensions())?;
+    DynamicImage::from_decoder(decoder).map_err(image_error)
+}
+
+fn image_error(error: image::ImageError) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("剪贴板图片无效：{error}"),
+    )
 }
 
 fn encode_png(image: DynamicImage) -> io::Result<(Vec<u8>, u32, u32)> {
@@ -897,27 +910,74 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
+fn validate_color_masks(bit_count: u16, masks: [u32; 4]) -> io::Result<()> {
+    let valid_bits = u32::MAX >> (32 - bit_count);
+    let mut used = 0;
+    for (channel, mask) in masks.into_iter().enumerate() {
+        if channel == 3 && mask == 0 {
+            continue;
+        }
+        if mask == 0 || mask & !valid_bits != 0 || mask & used != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "剪贴板 DIB 颜色掩码无效",
+            ));
+        }
+        let normalized = mask >> mask.trailing_zeros();
+        if normalized & normalized.wrapping_add(1) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "剪贴板 DIB 颜色掩码不连续",
+            ));
+        }
+        used |= mask;
+    }
+    Ok(())
+}
+
 fn extract_channel(pixel: u32, mask: u32) -> u8 {
     if mask == 0 {
         return 0;
     }
     let shift = mask.trailing_zeros();
-    let bits = (mask >> shift).count_ones();
-    if bits == 0 {
-        return 0;
-    }
-    let value = (pixel & mask) >> shift;
-    if bits == 8 {
-        value as u8
-    } else {
-        let max = (1u32 << bits) - 1;
-        ((value * 255 + max / 2) / max) as u8
-    }
+    let max = u64::from(mask >> shift);
+    let value = u64::from((pixel & mask) >> shift);
+    ((value * 255 + max / 2) / max) as u8
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_disconnect_is_distinct_from_an_empty_event_queue() {
+        let (commands, _requests) = mpsc::channel();
+        let (response, events) = mpsc::channel();
+        let clipboard = Clipboard { commands, events };
+        assert!(clipboard.take_event().is_none());
+        drop(response);
+        assert!(matches!(clipboard.take_event(), Some(Event::WorkerStopped)));
+    }
+
+    #[test]
+    fn png_and_dib_share_the_clipboard_dimension_limits() {
+        let too_wide = RgbaImage::new(MAX_IMAGE_DIM + 1, 1);
+        let (png, _, _) = encode_png(DynamicImage::ImageRgba8(too_wide.clone())).unwrap();
+        let png_error = decode_image(&png, ImageFormat::Png).unwrap_err();
+        let dib_error = dib_to_png(&rgba_to_dib(&too_wide)).unwrap_err();
+        assert_eq!(png_error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(dib_error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn validates_color_masks_for_bit_depth_and_channel_layout() {
+        assert!(validate_color_masks(16, [0xF800, 0x07E0, 0x001F, 0]).is_ok());
+        assert!(validate_color_masks(16, [0x1_F800, 0x07E0, 0x001F, 0]).is_err());
+        assert!(validate_color_masks(16, [0xF800, 0xF800, 0x001F, 0]).is_err());
+        assert!(validate_color_masks(16, [0xA800, 0x07E0, 0x001F, 0]).is_err());
+        assert_eq!(extract_channel(0xF800, 0xF800), 255);
+        assert_eq!(extract_channel(0x0200, 0x03FF), 128);
+    }
 
     #[test]
     fn prefers_image_over_file_paths_and_text() {

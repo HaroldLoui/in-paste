@@ -81,6 +81,7 @@ src/
 
 - [开发计划（当前实现、尺寸、里程碑）](docs/PLAN.md)
 - [后续开发任务书（业务阶段）](docs/DEV.md)
+- [SQLite 剪贴板历史接入设计](docs/SQLITE.md)
 - [技术评审与窗口层记录](docs/REVIEW.md)（历史文档，§1–§7 为已弃用的 egui 原型）
 - [界面示意图](ui.png)
 

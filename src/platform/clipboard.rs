@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 use image::codecs::bmp::BmpDecoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, POINT};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_BUSY, GlobalFree, HGLOBAL, HWND, POINT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_BITFIELDS, BI_JPEG, BI_PNG, BI_RGB, BI_RLE4, BI_RLE8, BITMAPINFOHEADER,
+    BI_BITFIELDS, BI_JPEG, BI_PNG, BI_RGB, BI_RLE4, BI_RLE8, BITMAPV5HEADER, LCS_GM_IMAGES,
 };
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -26,6 +28,7 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows_sys::Win32::UI::ColorSystem::LCS_sRGB;
 use windows_sys::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 
 use crate::core::{Content, ImageData, hash_bytes};
@@ -71,19 +74,7 @@ impl Clipboard {
                 loop {
                     match requests.recv_timeout(Duration::from_millis(50)) {
                         Ok((id, content)) => {
-                            let started = Instant::now();
-                            let result = loop {
-                                match listener.write_content(&content) {
-                                    Err(error)
-                                        if error.kind() != io::ErrorKind::InvalidInput
-                                            && started.elapsed() < RETRY_TIMEOUT =>
-                                    {
-                                        std::thread::sleep(RETRY_DELAY);
-                                    }
-                                    result => break result,
-                                }
-                            };
-                            let event = match result {
+                            let event = match listener.write_content(&content) {
                                 Ok(()) => Event::Copied(id),
                                 Err(error) => Event::CopyError(format!("复制失败：{error}")),
                             };
@@ -130,7 +121,6 @@ struct Listener {
     last_sequence: Option<u32>,
     retry_started: Option<Instant>,
     retry_at: Instant,
-    last_written: Option<Content>,
 }
 
 impl Listener {
@@ -144,7 +134,6 @@ impl Listener {
             last_sequence: None,
             retry_started: None,
             retry_at: Instant::now(),
-            last_written: None,
         })
     }
 
@@ -164,18 +153,11 @@ impl Listener {
         }
 
         match read_clipboard(self.hwnd) {
-            Ok((sequence, owner, content)) => {
+            Ok((sequence, content)) => {
                 self.last_sequence = Some(sequence);
                 self.pending = false;
                 self.retry_started = None;
-                if owner == self.hwnd
-                    && content.is_some()
-                    && content.as_ref() == self.last_written.as_ref()
-                {
-                    Ok(None)
-                } else {
-                    Ok(content)
-                }
+                Ok(content)
             }
             Err(error) => {
                 let now = Instant::now();
@@ -193,37 +175,17 @@ impl Listener {
         }
     }
 
-    pub fn write_content(&mut self, content: &Content) -> io::Result<()> {
+    pub fn write_content(&self, content: &Content) -> io::Result<()> {
         let entries = match content {
             Content::Text(text) => prepare_text_entries(text)?,
             Content::Files(paths) => prepare_file_entries(paths)?,
             Content::Image(image) => prepare_image_entries(image)?,
         };
-        self.commit_clipboard(content, entries)
-    }
-
-    fn commit_clipboard(
-        &mut self,
-        content: &Content,
-        entries: Vec<(u32, GlobalMemory)>,
-    ) -> io::Result<()> {
-        let opened = OpenedClipboard::open(self.hwnd)?;
+        let _opened = OpenedClipboard::open_for_write(self.hwnd)?;
         if unsafe { EmptyClipboard() } == 0 {
             return Err(io::Error::last_os_error());
         }
-        for (format, mut memory) in entries {
-            if unsafe { SetClipboardData(format, memory.0) }.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // 成功后系统接管 HGLOBAL，Drop 只释放仍归本应用所有的内存。
-            memory.0 = std::ptr::null_mut();
-        }
-        self.last_sequence = Some(unsafe { GetClipboardSequenceNumber() });
-        drop(opened);
-        self.pending = false;
-        self.retry_started = None;
-        self.last_written = Some(content.clone());
-        Ok(())
+        entries.publish(|(format, memory)| memory.publish(format))
     }
 }
 
@@ -241,6 +203,22 @@ impl OpenedClipboard {
             return Err(io::Error::last_os_error());
         }
         Ok(Self)
+    }
+
+    fn open_for_write(hwnd: isize) -> io::Result<Self> {
+        let started = Instant::now();
+        loop {
+            match Self::open(hwnd) {
+                Err(error)
+                    if error.raw_os_error().is_some_and(|code| {
+                        matches!(code as u32, ERROR_ACCESS_DENIED | ERROR_BUSY)
+                    }) && started.elapsed() < RETRY_TIMEOUT =>
+                {
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                result => return result,
+            }
+        }
     }
 }
 
@@ -268,6 +246,15 @@ impl GlobalMemory {
         }
         Ok(memory)
     }
+
+    fn publish(mut self, format: u32) -> io::Result<()> {
+        if unsafe { SetClipboardData(format, self.0) }.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // 成功后系统接管 HGLOBAL。
+        self.0 = std::ptr::null_mut();
+        Ok(())
+    }
 }
 
 impl Drop for GlobalMemory {
@@ -294,7 +281,30 @@ fn preferred_drop_effect_format() -> u32 {
     })
 }
 
-fn prepare_text_entries(text: &str) -> io::Result<Vec<(u32, GlobalMemory)>> {
+type ClipboardEntry = (u32, GlobalMemory);
+
+struct WriteFormats<T> {
+    primary: T,
+    alternate: Option<T>,
+    metadata: Option<T>,
+}
+
+impl<T> WriteFormats<T> {
+    fn publish(self, mut publish: impl FnMut(T) -> io::Result<()>) -> io::Result<()> {
+        let primary = publish(self.primary);
+        let alternate = self.alternate.map(&mut publish);
+        // PNG 和 DIBV5 都能独立用于粘贴。文件操作标记本身不承载内容。
+        if !alternate.is_some_and(|result| result.is_ok()) {
+            primary?;
+        }
+        if let Some(metadata) = self.metadata {
+            let _ = publish(metadata);
+        }
+        Ok(())
+    }
+}
+
+fn prepare_text_entries(text: &str) -> io::Result<WriteFormats<ClipboardEntry>> {
     let encoded: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let byte_len = encoded.len() * size_of::<u16>();
     if byte_len > MAX_TEXT_BYTES || text.contains('\0') {
@@ -315,10 +325,14 @@ fn prepare_text_entries(text: &str) -> io::Result<Vec<(u32, GlobalMemory)>> {
         std::ptr::copy_nonoverlapping(encoded.as_ptr(), destination.cast::<u16>(), encoded.len());
         GlobalUnlock(memory.0);
     }
-    Ok(vec![(CF_UNICODETEXT as u32, memory)])
+    Ok(WriteFormats {
+        primary: (CF_UNICODETEXT as u32, memory),
+        alternate: None,
+        metadata: None,
+    })
 }
 
-fn prepare_file_entries(paths: &[PathBuf]) -> io::Result<Vec<(u32, GlobalMemory)>> {
+fn prepare_file_entries(paths: &[PathBuf]) -> io::Result<WriteFormats<ClipboardEntry>> {
     if paths.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "文件列表为空"));
     }
@@ -364,18 +378,19 @@ fn prepare_file_entries(paths: &[PathBuf]) -> io::Result<Vec<(u32, GlobalMemory)
         GlobalUnlock(memory.0);
     }
 
-    let mut entries = vec![(CF_HDROP as u32, memory)];
     let drop_effect_fmt = preferred_drop_effect_format();
-    if drop_effect_fmt != 0 {
-        entries.push((
-            drop_effect_fmt,
-            GlobalMemory::from_bytes(&DROPEFFECT_COPY.to_le_bytes())?,
-        ));
-    }
-    Ok(entries)
+    let metadata = (drop_effect_fmt != 0)
+        .then(|| GlobalMemory::from_bytes(&DROPEFFECT_COPY.to_le_bytes()).ok())
+        .flatten()
+        .map(|effect| (drop_effect_fmt, effect));
+    Ok(WriteFormats {
+        primary: (CF_HDROP as u32, memory),
+        alternate: None,
+        metadata,
+    })
 }
 
-fn prepare_image_entries(image_data: &ImageData) -> io::Result<Vec<(u32, GlobalMemory)>> {
+fn prepare_image_entries(image_data: &ImageData) -> io::Result<WriteFormats<ClipboardEntry>> {
     if image_data.png.len() > MAX_IMAGE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -383,15 +398,21 @@ fn prepare_image_entries(image_data: &ImageData) -> io::Result<Vec<(u32, GlobalM
         ));
     }
     let decoded = decode_image(&image_data.png, ImageFormat::Png)?;
-    let dib = rgba_to_dib(&decoded.to_rgba8());
-
-    let mut entries = Vec::with_capacity(2);
+    let dib = GlobalMemory::from_bytes(&rgba_to_dibv5(&decoded.into_rgba8()))
+        .map(|memory| (CF_DIBV5 as u32, memory));
     let png_fmt = png_clipboard_format();
-    if png_fmt != 0 {
-        entries.push((png_fmt, GlobalMemory::from_bytes(&image_data.png)?));
-    }
-    entries.push((CF_DIB as u32, GlobalMemory::from_bytes(&dib)?));
-    Ok(entries)
+    let png = (png_fmt != 0)
+        .then(|| GlobalMemory::from_bytes(&image_data.png).ok())
+        .flatten();
+    let (primary, alternate) = match png {
+        Some(memory) => ((png_fmt, memory), dib.ok()),
+        None => (dib?, None),
+    };
+    Ok(WriteFormats {
+        primary,
+        alternate,
+        metadata: None,
+    })
 }
 
 enum RawClipboard {
@@ -415,10 +436,13 @@ enum Candidate {
     Superseded,
 }
 
-fn read_clipboard(hwnd: isize) -> io::Result<(u32, isize, Option<Content>)> {
+fn read_clipboard(hwnd: isize) -> io::Result<(u32, Option<Content>)> {
     let mut opened = Some(OpenedClipboard::open(hwnd)?);
     let mut sequence = unsafe { GetClipboardSequenceNumber() };
-    let owner = unsafe { GetClipboardOwner() } as isize;
+    // 历史回写使用主窗作为 owner，跳过自身写入，包括仅写入了兼容格式的情况。
+    if unsafe { GetClipboardOwner() } as isize == hwnd {
+        return Ok((sequence, None));
+    }
 
     let content = capture_content(|format| {
         if opened.is_none() {
@@ -437,7 +461,7 @@ fn read_clipboard(hwnd: isize) -> io::Result<(u32, isize, Option<Content>)> {
         }
         Ok(Candidate::Current(raw))
     })?;
-    Ok((sequence, owner, content))
+    Ok((sequence, content))
 }
 
 fn capture_content(
@@ -746,9 +770,12 @@ fn dib_to_png(dib: &[u8]) -> io::Result<(Vec<u8>, u32, u32)> {
     let mut pixels_end = pixel_offset
         .checked_add(pixel_bytes)
         .ok_or_else(invalid_offset)?;
-    if bi_size >= 52 && compression == BI_BITFIELDS && dib.len().checked_sub(pixels_end) == Some(12)
+    if bi_size >= 52
+        && compression == BI_BITFIELDS
+        && dib.len().checked_sub(pixels_end) == Some(12)
+        && dib.get(bi_size as usize..bi_size as usize + 12) == dib.get(40..52)
     {
-        // 部分写入方会在 V4/V5 头后再追加 12 字节掩码。
+        // 仅在头后确实重复了三个掩码时跳过，普通内存对齐尾部留白不算。
         pixel_offset += 12;
         pixels_end = dib.len();
     }
@@ -878,24 +905,32 @@ fn encode_png(image: DynamicImage) -> io::Result<(Vec<u8>, u32, u32)> {
     Ok((png, width, height))
 }
 
-fn rgba_to_dib(rgba: &RgbaImage) -> Vec<u8> {
+fn rgba_to_dibv5(rgba: &RgbaImage) -> Vec<u8> {
     let width = rgba.width();
     let height = rgba.height();
     let pixel_bytes = (width as usize) * (height as usize) * 4;
-    let mut dib = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + pixel_bytes);
+    let header_size = size_of::<BITMAPV5HEADER>();
+    let mut dib = Vec::with_capacity(header_size + pixel_bytes);
+    dib.resize(header_size, 0);
 
-    // BITMAPINFOHEADER (40 bytes, bottom-up 32bpp BI_RGB BGRA)
-    dib.extend_from_slice(&(size_of::<BITMAPINFOHEADER>() as u32).to_le_bytes());
-    dib.extend_from_slice(&(width as i32).to_le_bytes());
-    dib.extend_from_slice(&(height as i32).to_le_bytes());
-    dib.extend_from_slice(&1u16.to_le_bytes());
-    dib.extend_from_slice(&32u16.to_le_bytes());
-    dib.extend_from_slice(&BI_RGB.to_le_bytes());
-    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    dib.extend_from_slice(&0i32.to_le_bytes());
-    dib.extend_from_slice(&0i32.to_le_bytes());
-    dib.extend_from_slice(&0u32.to_le_bytes());
-    dib.extend_from_slice(&0u32.to_le_bytes());
+    // Bottom-up 32bpp BGRA，显式声明 alpha，兼容整张透明的图片。
+    for (offset, value) in [
+        (0, header_size as u32),
+        (4, width),
+        (8, height),
+        (16, BI_BITFIELDS),
+        (20, pixel_bytes as u32),
+        (40, 0x00FF_0000),
+        (44, 0x0000_FF00),
+        (48, 0x0000_00FF),
+        (52, 0xFF00_0000),
+        (56, LCS_sRGB as u32),
+        (108, LCS_GM_IMAGES as u32),
+    ] {
+        dib[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes());
 
     for y in (0..height).rev() {
         for x in 0..width {
@@ -950,6 +985,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipboard_write_succeeds_when_one_image_format_is_published() {
+        for failing in ["png", "dib"] {
+            let formats = WriteFormats {
+                primary: "png",
+                alternate: Some("dib"),
+                metadata: None,
+            };
+            let mut written = Vec::new();
+            formats
+                .publish(|format| {
+                    if format == failing {
+                        return Err(io::Error::other("format failed"));
+                    }
+                    written.push(format);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(written, [if failing == "png" { "dib" } else { "png" }]);
+        }
+    }
+
+    #[test]
+    fn clipboard_write_does_not_publish_only_file_metadata() {
+        let formats = WriteFormats {
+            primary: "files",
+            alternate: None,
+            metadata: Some("effect"),
+        };
+        let mut attempted = Vec::new();
+        let result = formats.publish(|format| {
+            attempted.push(format);
+            Err(io::Error::other("format failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempted, ["files"]);
+    }
+
+    #[test]
+    fn clipboard_write_retains_files_when_optional_metadata_fails() {
+        let formats = WriteFormats {
+            primary: "files",
+            alternate: None,
+            metadata: Some("effect"),
+        };
+        let mut attempted = Vec::new();
+        formats
+            .publish(|format| {
+                attempted.push(format);
+                if format == "files" {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("format failed"))
+                }
+            })
+            .unwrap();
+        assert_eq!(attempted, ["files", "effect"]);
+    }
+
+    #[test]
     fn worker_disconnect_is_distinct_from_an_empty_event_queue() {
         let (commands, _requests) = mpsc::channel();
         let (response, events) = mpsc::channel();
@@ -964,7 +1058,7 @@ mod tests {
         let too_wide = RgbaImage::new(MAX_IMAGE_DIM + 1, 1);
         let (png, _, _) = encode_png(DynamicImage::ImageRgba8(too_wide.clone())).unwrap();
         let png_error = decode_image(&png, ImageFormat::Png).unwrap_err();
-        let dib_error = dib_to_png(&rgba_to_dib(&too_wide)).unwrap_err();
+        let dib_error = dib_to_png(&rgba_to_dibv5(&too_wide)).unwrap_err();
         assert_eq!(png_error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(dib_error.kind(), io::ErrorKind::InvalidData);
     }
@@ -998,7 +1092,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_dib_when_png_cannot_be_decoded() {
-        let dib = rgba_to_dib(&RgbaImage::new(2, 1));
+        let dib = rgba_to_dibv5(&RgbaImage::new(2, 1));
         let content = capture_content(|format| {
             let raw = match format {
                 CaptureFormat::Png => Some(RawClipboard::Png(vec![0])),
@@ -1043,7 +1137,7 @@ mod tests {
         src.put_pixel(0, 1, image::Rgba([50, 60, 220, 64]));
         src.put_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
 
-        let dib = rgba_to_dib(&src);
+        let dib = rgba_to_dibv5(&src);
         let (png, width, height) = dib_to_png(&dib).unwrap();
         assert_eq!((width, height), (2, 2));
 
@@ -1051,6 +1145,28 @@ mod tests {
             .unwrap()
             .to_rgba8();
         assert_eq!(decoded, src);
+    }
+
+    #[test]
+    fn dibv5_preserves_a_fully_transparent_image() {
+        let src = RgbaImage::from_pixel(2, 1, image::Rgba([40, 50, 60, 0]));
+        let (png, _, _) = dib_to_png(&rgba_to_dibv5(&src)).unwrap();
+        assert_eq!(
+            decode_image(&png, ImageFormat::Png).unwrap().into_rgba8(),
+            src
+        );
+    }
+
+    #[test]
+    fn dibv5_ignores_trailing_allocation_padding() {
+        let src = RgbaImage::from_pixel(1, 1, image::Rgba([40, 50, 60, 128]));
+        let mut dib = rgba_to_dibv5(&src);
+        dib.extend_from_slice(&[0; 12]);
+        let (png, _, _) = dib_to_png(&dib).unwrap();
+        assert_eq!(
+            decode_image(&png, ImageFormat::Png).unwrap().into_rgba8(),
+            src
+        );
     }
 
     #[test]

@@ -109,20 +109,14 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 加载系统 CJK 字体；失败不致命（DirectWrite 仍可解析已装字体）。
+/// 注册随应用打包的字体，系统字体交给 Windows 在运行时解析。
 fn register_fonts(cx: &mut App) {
-    let candidates: [&[u8]; 4] = [
+    let bundled: [&[u8]; 2] = [
         include_bytes!("../assets/fonts/HarmonyOS_Sans_SC_Regular.ttf"),
         include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        include_bytes!("C:/Windows/Fonts/msyh.ttc"),
-        include_bytes!("C:/Windows/Fonts/segoeui.ttf"),
     ];
-    for bytes in candidates {
-        let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(bytes)]);
+    let fonts = bundled.into_iter().map(Cow::Borrowed).collect();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        eprintln!("[in-paste] failed to register bundled fonts: {error}");
     }
-    let families = cx.text_system().all_font_names();
-    let has_yahei = families
-        .iter()
-        .any(|f| f.contains("YaHei") || f.contains("微软雅黑"));
-    eprintln!("[in-paste] YaHei visible={has_yahei}");
 }

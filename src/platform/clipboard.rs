@@ -383,18 +383,22 @@ fn excludes_clipboard_history() -> io::Result<bool> {
         return Ok(false);
     }
 
-    // 标记存在时只有有效的 DWORD 1 明确允许保存，读不到标记也跳过内容。
     let memory = unsafe { GetClipboardData(can_include) };
+    Ok(!history_marker_allows_capture(memory))
+}
+
+fn history_marker_allows_capture(memory: HGLOBAL) -> bool {
+    // 标记存在时只有有效的 DWORD 1 明确允许保存，读不到标记也跳过内容。
     if memory.is_null() || unsafe { GlobalSize(memory) } < size_of::<u32>() {
-        return Ok(true);
+        return false;
     }
     let pointer = unsafe { GlobalLock(memory) };
     if pointer.is_null() {
-        return Ok(true);
+        return false;
     }
     let value = u32::from_le(unsafe { pointer.cast::<u32>().read_unaligned() });
     unsafe { GlobalUnlock(memory) };
-    Ok(value != 1)
+    value == 1
 }
 
 type ClipboardEntry = (u32, GlobalMemory);
@@ -1102,6 +1106,15 @@ fn extract_channel(pixel: u32, mask: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_permission_requires_an_explicit_allow_dword() {
+        for (value, allowed) in [(0u32, false), (1, true), (2, false)] {
+            let memory = GlobalMemory::from_bytes(&value.to_le_bytes()).unwrap();
+            assert_eq!(history_marker_allows_capture(memory.0), allowed);
+        }
+        assert!(!history_marker_allows_capture(std::ptr::null_mut()));
+    }
 
     #[test]
     fn clipboard_write_succeeds_when_one_image_format_is_published() {

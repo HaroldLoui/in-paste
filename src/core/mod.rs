@@ -2,4 +2,4 @@
 
 pub mod model;
 
-pub use model::{Content, History, ImageData, Item, Kind, hash_bytes};
+pub use model::{Content, History, ImageData, Item, Kind, MAX_ITEMS, hash_bytes};

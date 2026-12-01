@@ -1,6 +1,6 @@
 //! 应用状态机：剪贴板历史、选择/过滤、预览、窗口显隐与键盘导航。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,10 +9,14 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use crate::core::{Content, History, Item};
-use crate::platform::clipboard::{Clipboard, Event as ClipboardEvent};
+use crate::platform::clipboard::{Clipboard, Event as ClipboardEvent, StartupPolicy};
 use crate::platform::hotkey::Hotkey;
 use crate::platform::single_instance::Instance;
 use crate::platform::{self, Tray, TrayAction, windows::win};
+use crate::storage::{
+    CaptureChange, CaptureOutcome, Command as StorageCommand, Event as StorageEvent, StorageClient,
+    StorageOp, StorageStatus,
+};
 use crate::theme::*;
 use crate::ui::preview::{
     PREVIEW_MARGIN, PREVIEW_SCREEN_MARGIN, PREVIEW_WIN_H, PREVIEW_WIN_W, PreviewSide, PreviewState,
@@ -30,6 +34,16 @@ enum View {
     List,
     Settings,
 }
+
+#[derive(Clone, Debug)]
+enum HistoryStorage {
+    Connecting,
+    Ready,
+    Degraded(String),
+    Unavailable(String),
+}
+
+const MAX_PENDING_CAPTURES: usize = 64;
 
 pub struct UiApp {
     window: AnyWindowHandle,
@@ -55,6 +69,11 @@ pub struct UiApp {
     hotkey: Option<Hotkey>,
     hotkey_error: Option<String>,
     clipboard: Option<Clipboard>,
+    storage: Option<StorageClient>,
+    storage_state: HistoryStorage,
+    pending_captures: VecDeque<Content>,
+    pin_pending: HashSet<u64>,
+    last_storage_error: Option<(Instant, String)>,
     images: HashMap<u64, Arc<gpui_kit::Image>>,
     error: Option<String>,
     copying: bool,
@@ -64,7 +83,13 @@ pub struct UiApp {
 }
 
 impl UiApp {
-    pub fn new(window: &mut Window, previous_foreground: isize, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        previous_foreground: isize,
+        storage: Option<StorageClient>,
+        storage_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("search..."));
         let preview_state = cx.new(|_| PreviewState::default());
 
@@ -96,7 +121,19 @@ impl UiApp {
             }
             Err(error) => (None, Some(format!("全局快捷键注册失败：{error}"))),
         };
-        let (clipboard, error) = match Clipboard::install(main_hwnd) {
+        let storage_state = if storage.is_some() {
+            HistoryStorage::Connecting
+        } else {
+            HistoryStorage::Unavailable(
+                storage_error.unwrap_or_else(|| "历史数据库不可用".to_owned()),
+            )
+        };
+        let startup_policy = if storage.is_some() {
+            StartupPolicy::Baseline
+        } else {
+            StartupPolicy::ImportCurrent
+        };
+        let (clipboard, error) = match Clipboard::install(main_hwnd, startup_policy) {
             Ok(clipboard) => (Some(clipboard), None),
             Err(error) => (None, Some(format!("剪贴板监听注册失败：{error}"))),
         };
@@ -121,6 +158,11 @@ impl UiApp {
             hotkey,
             hotkey_error,
             clipboard,
+            storage,
+            storage_state,
+            pending_captures: VecDeque::new(),
+            pin_pending: HashSet::new(),
+            last_storage_error: None,
             images: HashMap::new(),
             error,
             copying: false,
@@ -152,6 +194,222 @@ impl UiApp {
 
     fn query(&self, cx: &App) -> String {
         self.search.read(cx).value().to_string()
+    }
+
+    fn storage_active(&self) -> bool {
+        self.storage.is_some() && !matches!(self.storage_state, HistoryStorage::Unavailable(_))
+    }
+
+    fn storage_connecting(&self) -> bool {
+        matches!(self.storage_state, HistoryStorage::Connecting)
+    }
+
+    fn storage_note(&self) -> Option<String> {
+        match &self.storage_state {
+            HistoryStorage::Degraded(reason) => Some(format!("历史存储降级：{reason}")),
+            HistoryStorage::Unavailable(reason) => {
+                Some(format!("历史持久化不可用，当前为内存模式：{reason}"))
+            }
+            HistoryStorage::Connecting | HistoryStorage::Ready => None,
+        }
+    }
+
+    fn report_storage_error(&mut self, message: String) {
+        let now = Instant::now();
+        if let Some((at, previous)) = &self.last_storage_error
+            && *previous == message
+            && now.duration_since(*at) < Duration::from_secs(30)
+        {
+            return;
+        }
+        self.last_storage_error = Some((now, message.clone()));
+        self.error = Some(message);
+    }
+
+    fn on_storage_lost(&mut self, reason: String) {
+        self.storage = None;
+        self.storage_state = HistoryStorage::Unavailable(reason.clone());
+        self.pin_pending.clear();
+        self.report_storage_error(reason);
+    }
+
+    fn send_storage(&mut self, command: StorageCommand) -> bool {
+        let result = self.storage.as_ref().map(|storage| storage.send(command));
+        match result {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                self.on_storage_lost(format!("历史存储连接已断开：{error}"));
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn queue_pending_capture(&mut self, content: Content) {
+        if self.pending_captures.len() >= MAX_PENDING_CAPTURES {
+            self.pending_captures.pop_front();
+        }
+        self.pending_captures.push_back(content);
+    }
+
+    fn handle_storage_event(&mut self, event: StorageEvent, cx: &mut Context<Self>) {
+        match event {
+            StorageEvent::Loaded { items, status } => self.apply_loaded(items, status, cx),
+            StorageEvent::Captured(outcome) => self.apply_capture_outcome(outcome, cx),
+            StorageEvent::Touched {
+                id,
+                found,
+                updated_at,
+                activity_seq,
+            } => {
+                if found {
+                    self.history.apply_touch(id, activity_seq, updated_at);
+                }
+                self.hovered = None;
+                self.reconcile_selection(cx);
+            }
+            StorageEvent::PinChanged { id, found, pinned } => {
+                self.pin_pending.remove(&id);
+                if found {
+                    self.history.set_pinned(id, pinned);
+                }
+                self.hovered = None;
+                self.reconcile_selection(cx);
+            }
+            StorageEvent::Deleted { id, found } => {
+                self.pin_pending.remove(&id);
+                if found {
+                    self.history.remove(id);
+                    self.sync_images(cx);
+                }
+                self.reconcile_selection(cx);
+            }
+            StorageEvent::Cleared => self.apply_local_clear(cx),
+            StorageEvent::Error { op, id, message } => {
+                if op == StorageOp::SetPinned
+                    && let Some(id) = id
+                {
+                    self.pin_pending.remove(&id);
+                }
+                self.report_storage_error(format!("{}失败：{message}", op.label()));
+            }
+            StorageEvent::Degraded(reason) => {
+                if matches!(
+                    self.storage_state,
+                    HistoryStorage::Ready | HistoryStorage::Degraded(_)
+                ) {
+                    self.storage_state = HistoryStorage::Degraded(reason);
+                }
+            }
+            StorageEvent::Halted(reason) => self.fall_back_to_memory(reason, cx),
+            StorageEvent::Stopped => self.fall_back_to_memory(
+                "历史存储线程已停止，后续记录只保存在内存中，请重启 in-paste".to_owned(),
+                cx,
+            ),
+        }
+        cx.notify();
+    }
+
+    /// 运行中失去存储：保留当前列表，之后的操作都在内存里完成。
+    fn fall_back_to_memory(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.on_storage_lost(reason);
+        let pending: Vec<Content> = self.pending_captures.drain(..).collect();
+        if !pending.is_empty() {
+            for content in pending {
+                self.history.capture(content);
+            }
+            self.after_history_change(cx);
+        }
+    }
+
+    fn apply_loaded(&mut self, items: Vec<Item>, status: StorageStatus, cx: &mut Context<Self>) {
+        match status {
+            StorageStatus::Unavailable(reason) => {
+                self.storage = None;
+                self.storage_state = HistoryStorage::Unavailable(reason);
+                let pending: Vec<Content> = self.pending_captures.drain(..).collect();
+                for content in pending {
+                    self.history.capture(content);
+                }
+                // 剪贴板是按持久化模式以 Baseline 安装的；内存模式恢复“启动时导入当前剪贴板”。
+                if let Some(clipboard) = &self.clipboard
+                    && let Err(error) = clipboard.import_current()
+                {
+                    self.error = Some(format!("剪贴板采集已停止：{error}"));
+                }
+                self.after_history_change(cx);
+            }
+            StorageStatus::Ready => {
+                self.apply_snapshot(items, HistoryStorage::Ready, cx);
+            }
+            StorageStatus::Degraded(reason) => {
+                self.apply_snapshot(items, HistoryStorage::Degraded(reason), cx);
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, items: Vec<Item>, state: HistoryStorage, cx: &mut Context<Self>) {
+        self.history.replace(items);
+        self.storage_state = state;
+        let pending: Vec<Content> = self.pending_captures.drain(..).collect();
+        for content in pending {
+            if !self.send_storage(StorageCommand::Capture(content.clone())) {
+                self.history.capture(content);
+            }
+        }
+        self.after_history_change(cx);
+    }
+
+    fn apply_capture_outcome(&mut self, outcome: CaptureOutcome, cx: &mut Context<Self>) {
+        let CaptureOutcome {
+            change,
+            evicted,
+            error,
+        } = outcome;
+        if let Some(error) = error {
+            self.report_storage_error(error);
+        } else {
+            self.error = None;
+        }
+        match change {
+            Some(CaptureChange::Inserted(item)) => self.history.insert_committed(item),
+            Some(CaptureChange::Touched {
+                id,
+                updated_at,
+                activity_seq,
+            }) => self.history.apply_touch(id, activity_seq, updated_at),
+            None => {}
+        }
+        for id in evicted {
+            self.history.remove(id);
+            self.pin_pending.remove(&id);
+        }
+        self.hovered = None;
+        self.sync_images(cx);
+        self.reconcile_selection(cx);
+        cx.notify();
+    }
+
+    fn after_history_change(&mut self, cx: &mut Context<Self>) {
+        self.hovered = None;
+        self.sync_images(cx);
+        self.reconcile_selection(cx);
+        cx.notify();
+    }
+
+    fn apply_local_clear(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
+        self.selected = None;
+        self.hovered = None;
+        self.scroll = 0.0;
+        self.pin_pending.clear();
+        self.preview_state.update(cx, |state, cx| {
+            *state = PreviewState::default();
+            cx.notify();
+        });
+        self.sync_images(cx);
+        self.refresh_preview(cx);
+        cx.notify();
     }
 
     fn visible(&self, query: &str) -> Vec<usize> {
@@ -368,17 +626,15 @@ impl UiApp {
         {
             self.error = Some(format!("剪贴板采集已停止：{error}"));
         }
-        self.history.clear();
-        self.selected = None;
-        self.hovered = None;
-        self.scroll = 0.0;
-        self.preview_state.update(cx, |state, cx| {
-            *state = PreviewState::default();
-            cx.notify();
-        });
-        self.sync_images(cx);
-        self.refresh_preview(cx);
-        cx.notify();
+        self.pending_captures.clear();
+        self.pin_pending.clear();
+        if self.storage_active() {
+            if !self.send_storage(StorageCommand::Clear) {
+                self.apply_local_clear(cx);
+            }
+        } else {
+            self.apply_local_clear(cx);
+        }
     }
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -431,10 +687,34 @@ impl UiApp {
                     Err(error) => self.error = Some(format!("复制失败：{error}")),
                 }
             }
-            row::RowAction::Pin => self.history.toggle_pin(id),
+            row::RowAction::Pin => {
+                if self.pin_pending.contains(&id) {
+                    return;
+                }
+                let Some(item) = self.history.items.iter().find(|item| item.id == id) else {
+                    return;
+                };
+                let pinned = !item.pinned;
+                if self.storage_active() {
+                    self.pin_pending.insert(id);
+                    if !self.send_storage(StorageCommand::SetPinned { id, pinned }) {
+                        self.pin_pending.remove(&id);
+                        self.history.set_pinned(id, pinned);
+                    }
+                } else {
+                    self.history.set_pinned(id, pinned);
+                }
+            }
             row::RowAction::Delete => {
-                self.history.remove(id);
-                self.sync_images(cx);
+                if self.storage_active() {
+                    if !self.send_storage(StorageCommand::Delete(id)) {
+                        self.history.remove(id);
+                        self.sync_images(cx);
+                    }
+                } else {
+                    self.history.remove(id);
+                    self.sync_images(cx);
+                }
             }
         }
         self.hovered = None;
@@ -613,19 +893,39 @@ impl UiApp {
 
     /// 后台线程做剪贴板读写，UI 线程只消费结果。
     fn poll(&mut self, instance: &Instance, cx: &mut Context<Self>) {
+        while let Some(event) = self.storage.as_ref().and_then(StorageClient::take_event) {
+            self.handle_storage_event(event, cx);
+        }
+
         while let Some(event) = self.clipboard.as_ref().and_then(Clipboard::take_event) {
             match event {
                 ClipboardEvent::Captured(content) => {
-                    self.history.capture(content);
-                    self.sync_images(cx);
-                    self.hovered = None;
                     self.error = None;
-                    self.reconcile_selection(cx);
+                    if self.storage_connecting() {
+                        self.queue_pending_capture(content);
+                    } else if self.storage_active() {
+                        if !self.send_storage(StorageCommand::Capture(content.clone())) {
+                            self.history.capture(content);
+                            self.sync_images(cx);
+                            self.reconcile_selection(cx);
+                        }
+                    } else {
+                        self.history.capture(content);
+                        self.sync_images(cx);
+                        self.hovered = None;
+                        self.reconcile_selection(cx);
+                    }
                 }
                 ClipboardEvent::Copied(id) => {
                     self.copying = false;
                     self.error = None;
-                    if let Some(item) = self.history.items.iter().find(|item| item.id == id) {
+                    let mut touched = false;
+                    if self.storage_active() {
+                        touched = self.send_storage(StorageCommand::Touch(id));
+                    }
+                    if !touched
+                        && let Some(item) = self.history.items.iter().find(|item| item.id == id)
+                    {
                         self.history.capture(item.content.clone());
                         self.sync_images(cx);
                     }
@@ -684,6 +984,7 @@ impl UiApp {
         let card_w = self.card_w;
         let card_h = self.card_h;
         let search = self.search.clone();
+        let storage_note = self.storage_note();
         let this = cx.entity();
 
         let mut card = div()
@@ -748,7 +1049,11 @@ impl UiApp {
                             .text_size(pxu(17.))
                             .text_color(c(MUTED))
                             .child(
-                                if self.history.items.is_empty() && capture_paused == Some(true) {
+                                if self.history.items.is_empty() && self.storage_connecting() {
+                                    "正在加载历史…"
+                                } else if self.history.items.is_empty()
+                                    && capture_paused == Some(true)
+                                {
                                     "剪贴板采集已暂停"
                                 } else if self.history.items.is_empty() {
                                     "复制文本、链接、图片或文件后，记录会显示在这里"
@@ -789,8 +1094,22 @@ impl UiApp {
                     self.hotkey_error.as_deref(),
                     capture_paused,
                     !self.history.items.is_empty(),
+                    storage_note.as_deref(),
                 ));
             }
+        }
+
+        if view_kind == View::List
+            && let Some(note) = &storage_note
+        {
+            card = card.child(
+                div()
+                    .px(px(TOOLBAR_PAD_X))
+                    .pb(pxu(8.))
+                    .text_size(pxu(15.))
+                    .text_color(c(MUTED))
+                    .child(note.clone()),
+            );
         }
 
         if let Some(error) = &self.error {

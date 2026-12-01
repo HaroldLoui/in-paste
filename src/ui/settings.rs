@@ -20,6 +20,7 @@ pub fn render_with_state(
     hotkey_error: Option<&str>,
     capture_paused: Option<bool>,
     has_history: bool,
+    storage_note: Option<&str>,
 ) -> impl IntoElement {
     let v_pin = view.clone();
     let v_pause = view.clone();
@@ -92,6 +93,13 @@ pub fn render_with_state(
                     })
                 })),
         )
+        .children(storage_note.map(|note| {
+            div()
+                .mt(pxu(16.))
+                .text_size(pxu(15.))
+                .text_color(c(MUTED))
+                .child(note.to_owned())
+        }))
         .child(div().mt(pxu(20.)).w_full().h(pxu(1.)).bg(c(DIVIDER)))
         .child(
             div()

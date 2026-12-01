@@ -9,10 +9,12 @@
 
 mod core;
 mod platform;
+mod storage;
 mod theme;
 mod ui;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -33,9 +35,34 @@ fn main() -> ExitCode {
     };
     let ui_instance = Rc::clone(&instance);
     let previous_foreground = win::foreground();
+
+    let (storage_client, storage_error, storage_shutdown) = match storage::initialize() {
+        Ok(storage) => {
+            let storage::Storage { client, shutdown } = storage;
+            (Some(client), None, Some(shutdown))
+        }
+        Err(error) => {
+            eprintln!("[in-paste] history storage unavailable: {error}");
+            (None, Some(error.to_string()), None)
+        }
+    };
+    // 正常退出时 `run` 返回后排空；注销/关机（WM_ENDSESSION）时 gpui 跑完 quit 回调就
+    // `process::exit`，`run` 不会返回，所以 quit 回调里也要排空。两条路径只执行一次。
+    let storage_shutdown = Rc::new(RefCell::new(storage_shutdown));
+    let quit_storage = Rc::clone(&storage_shutdown);
+
     application().with_assets(AppAssets).run(move |cx| {
         init(cx);
         ui::app::bind_keys(cx);
+
+        cx.on_app_quit(move |_| {
+            // 在回调里同步排空，不受 gpui 对 quit future 的 200ms 超时限制。
+            if let Some(shutdown) = quit_storage.borrow_mut().take() {
+                shutdown.shutdown();
+            }
+            async {}
+        })
+        .detach();
 
         register_fonts(cx);
         Theme::update(cx, |theme| {
@@ -78,14 +105,22 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
-        let (main_window, main_view) = open_window(opts, cx, |window, cx| {
+        let (main_window, main_view) = open_window(opts, cx, move |window, cx| {
             window.set_window_title("in-paste");
             // 样式与缩放接管在首帧前完成；NCCALCSIZE 改成客户区=窗口后要同步一次 viewport。
             if win::harden(window).is_some() {
                 eprintln!("[in-paste] hwnd hardened");
             }
             window.bounds_changed(cx);
-            let view = cx.new(|cx| ui::app::UiApp::new(window, previous_foreground, cx));
+            let view = cx.new(move |cx| {
+                ui::app::UiApp::new(
+                    window,
+                    previous_foreground,
+                    storage_client,
+                    storage_error,
+                    cx,
+                )
+            });
             ui::app::wire_actions(&view, cx);
             ui::app::spawn_poll(&view, ui_instance, cx);
             view
@@ -106,6 +141,10 @@ fn main() -> ExitCode {
 
         eprintln!("[in-paste] gpui rewrite started");
     });
+
+    if let Some(shutdown) = storage_shutdown.borrow_mut().take() {
+        shutdown.shutdown();
+    }
     ExitCode::SUCCESS
 }
 

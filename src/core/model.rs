@@ -60,6 +60,30 @@ impl Content {
             Self::Image(image) => image.png.is_empty() || image.width == 0 || image.height == 0,
         }
     }
+
+    /// 内容在存储层占用的近似字节数（不包含行、索引和页面开销）。
+    pub fn byte_size(&self) -> u64 {
+        match self {
+            Self::Text(text) => text.len() as u64,
+            Self::Files(files) => files
+                .iter()
+                .map(|path| path_utf16_len(path) as u64 * 2)
+                .sum(),
+            Self::Image(image) => image.png.len() as u64,
+        }
+    }
+}
+
+fn path_utf16_len(path: &Path) -> usize {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().len()
+    }
 }
 
 /// FNV-1a 64 位哈希，用于图片去重和资产标识。
@@ -81,6 +105,8 @@ pub struct Item {
     pub created_at: SystemTime,
     pub updated_at: SystemTime,
     pub pinned: bool,
+    /// 单调活跃序：排序只依赖它，避免同一毫秒内多次操作或时钟回拨导致顺序漂移。
+    pub activity_seq: u64,
 }
 
 impl Item {
@@ -138,6 +164,7 @@ impl Item {
 pub struct History {
     pub items: Vec<Item>,
     next_id: u64,
+    next_seq: u64,
 }
 
 impl History {
@@ -146,8 +173,10 @@ impl History {
             return;
         }
         let now = SystemTime::now();
+        let activity_seq = self.allocate_seq();
         if let Some(item) = self.items.iter_mut().find(|item| item.content == content) {
             item.updated_at = now;
+            item.activity_seq = activity_seq;
         } else {
             self.next_id += 1;
             let (kind, title) = classify_and_title(&content);
@@ -159,15 +188,51 @@ impl History {
                 created_at: now,
                 updated_at: now,
                 pinned: false,
+                activity_seq,
             });
         }
         self.sort();
         self.items.truncate(MAX_ITEMS);
     }
 
-    pub fn toggle_pin(&mut self, id: u64) {
+    /// 用数据库快照替换内存列表，并把 id / 活跃序游标推到已有最大值之后。
+    pub fn replace(&mut self, mut items: Vec<Item>) {
+        self.next_id = self
+            .next_id
+            .max(items.iter().map(|item| item.id).max().unwrap_or(0));
+        self.next_seq = self.next_seq.max(
+            items
+                .iter()
+                .map(|item| item.activity_seq)
+                .max()
+                .unwrap_or(0),
+        );
+        items.sort_by_key(sort_key);
+        self.items = items;
+    }
+
+    /// 应用存储线程已经提交的新记录；id 和活跃序由存储分配。
+    pub fn insert_committed(&mut self, item: Item) {
+        self.next_id = self.next_id.max(item.id);
+        self.next_seq = self.next_seq.max(item.activity_seq);
+        self.items.push(item);
+        self.sort();
+        self.items.truncate(MAX_ITEMS);
+    }
+
+    /// 应用存储线程已经提交的活跃时间更新。
+    pub fn apply_touch(&mut self, id: u64, activity_seq: u64, updated_at: SystemTime) {
         if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-            item.pinned = !item.pinned;
+            item.activity_seq = activity_seq;
+            item.updated_at = updated_at;
+        }
+        self.next_seq = self.next_seq.max(activity_seq);
+        self.sort();
+    }
+
+    pub fn set_pinned(&mut self, id: u64, pinned: bool) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.pinned = pinned;
         }
         self.sort();
     }
@@ -180,18 +245,24 @@ impl History {
         self.items.clear();
     }
 
+    fn allocate_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
     fn sort(&mut self) {
-        self.items.sort_by_key(|item| {
-            (
-                std::cmp::Reverse(item.pinned),
-                std::cmp::Reverse(item.updated_at),
-                std::cmp::Reverse(item.id),
-            )
-        });
+        self.items.sort_by_key(sort_key);
     }
 }
 
-fn classify_and_title(content: &Content) -> (Kind, String) {
+fn sort_key(item: &Item) -> (std::cmp::Reverse<bool>, std::cmp::Reverse<u64>) {
+    (
+        std::cmp::Reverse(item.pinned),
+        std::cmp::Reverse(item.activity_seq),
+    )
+}
+
+pub(crate) fn classify_and_title(content: &Content) -> (Kind, String) {
     match content {
         Content::Text(text) => {
             let trimmed = text.trim();
@@ -284,7 +355,7 @@ mod tests {
         let mut history = History::default();
         history.capture(text("  第一行\r\n第二行  "));
         let id = history.items[0].id;
-        history.toggle_pin(id);
+        history.set_pinned(id, true);
         history.capture(text("other"));
         history.capture(text("  第一行\r\n第二行  "));
         assert_eq!(history.items.len(), 2);
@@ -325,7 +396,7 @@ mod tests {
         let mut history = History::default();
         history.capture(text("pinned"));
         let id = history.items[0].id;
-        history.toggle_pin(id);
+        history.set_pinned(id, true);
         history.clear();
         assert!(history.items.is_empty());
         history.capture(text("new"));
@@ -337,7 +408,7 @@ mod tests {
         let mut history = History::default();
         history.capture(text("pinned"));
         let id = history.items[0].id;
-        history.toggle_pin(id);
+        history.set_pinned(id, true);
         for i in 0..MAX_ITEMS {
             history.capture(text(&i.to_string()));
         }

@@ -58,6 +58,15 @@ pub enum Event {
     WorkerStopped,
 }
 
+/// 启动时是否导入当前系统剪贴板。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupPolicy {
+    /// 内存模式保持旧行为：首次轮询把当前剪贴板收进历史。
+    ImportCurrent,
+    /// 持久化模式：只记录启动后新复制的内容，不复活清空前的旧内容。
+    Baseline,
+}
+
 #[derive(Clone, Copy, Default)]
 struct CaptureState {
     revision: u64,
@@ -67,6 +76,7 @@ struct CaptureState {
 enum Command {
     Copy(u64, Content),
     ResetCapture(CaptureState, u32),
+    ImportCurrent,
 }
 
 struct WorkerEvent {
@@ -81,8 +91,8 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
-    pub fn install(hwnd: isize) -> io::Result<Self> {
-        let mut listener = Listener::install(hwnd)?;
+    pub fn install(hwnd: isize, policy: StartupPolicy) -> io::Result<Self> {
+        let mut listener = Listener::install(hwnd, policy)?;
         let (commands, requests) = mpsc::channel();
         let (responses, events) = mpsc::channel();
         std::thread::Builder::new()
@@ -108,6 +118,7 @@ impl Clipboard {
                         Ok(Command::ResetCapture(state, sequence)) => {
                             listener.reset_capture(state, sequence);
                         }
+                        Ok(Command::ImportCurrent) => listener.import_current(),
                         Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
                     }
@@ -149,6 +160,12 @@ impl Clipboard {
 
     pub fn discard_pending_captures(&mut self) -> io::Result<()> {
         self.reset_capture(self.capture.paused)
+    }
+
+    /// 以 `Baseline` 安装后才发现数据库不可用时调用：退回内存模式的旧行为，
+    /// 把当前剪贴板收进历史。暂停中不导入。
+    pub fn import_current(&self) -> io::Result<()> {
+        self.send(Command::ImportCurrent)
     }
 
     fn reset_capture(&mut self, paused: bool) -> io::Result<()> {
@@ -193,18 +210,33 @@ struct Listener {
 }
 
 impl Listener {
-    pub fn install(hwnd: isize) -> io::Result<Self> {
-        if hwnd == 0 || unsafe { AddClipboardFormatListener(hwnd as HWND) } == 0 {
+    pub fn install(hwnd: isize, policy: StartupPolicy) -> io::Result<Self> {
+        if hwnd == 0 {
+            return Err(io::Error::other("剪贴板监听窗口无效"));
+        }
+        // Baseline 必须在注册监听前取值：注册之后复制的新内容会让序列号变化。
+        let baseline = match policy {
+            StartupPolicy::ImportCurrent => None,
+            StartupPolicy::Baseline => Some(unsafe { GetClipboardSequenceNumber() }),
+        };
+        if unsafe { AddClipboardFormatListener(hwnd as HWND) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
             hwnd,
             capture: CaptureState::default(),
             pending: true,
-            last_sequence: None,
+            last_sequence: baseline,
             retry_started: None,
             retry_at: Instant::now(),
         })
+    }
+
+    fn import_current(&mut self) {
+        self.last_sequence = None;
+        self.pending = !self.capture.paused;
+        self.retry_started = None;
+        self.retry_at = Instant::now();
     }
 
     fn reset_capture(&mut self, state: CaptureState, sequence: u32) {
